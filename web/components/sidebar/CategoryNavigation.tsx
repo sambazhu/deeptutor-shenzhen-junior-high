@@ -6,7 +6,7 @@ import { useId, useState, startTransition, type ReactNode } from 'react'
 import dynamic from 'next/dynamic'
 import { usePathname, useRouter } from 'next/navigation'
 import { m, useReducedMotion } from 'framer-motion'
-import { MessageCircle, Search, Columns3, PenLine, Compass, BookOpen, Target } from 'lucide-react'
+import { MessageCircle, Search, Columns3, PenLine, Compass, BookOpen, Target, HeartHandshake } from 'lucide-react'
 import { useStudentMode } from '@/hooks/useStudentMode'
 import {
   HomeShelfIcon,
@@ -66,7 +66,7 @@ export function useCategoryNavigation() {
     navVisibleUnderPolicy(item.href, learningPolicy?.allowedSurfaces ?? null)
   )
   const categories = studentMode
-    ? rawCategories.filter(item => item.id === 'home' || item.id === 'learning')
+    ? rawCategories.filter(item => item.id === 'home' || item.id === 'learning' || item.id === 'partners')
     : rawCategories
   const [visited, setVisited] = useState<NavigationCategory[]>([])
   const [selection, setSelection] = useState<{
@@ -113,7 +113,8 @@ export function CategoryTabs({
   const account = nav.categories.filter(item => item.account)
   // The account's shelves fold into a small pair while the workspace is in
   // use, and open under the pointer, under focus, or once one is selected.
-  const tucked = !collapsed && !peek && !account.some(item => item.id === nav.category)
+  // In student focus mode with only 1 account tab (partners), do not tuck.
+  const tucked = !collapsed && !peek && account.length > 1 && !account.some(item => item.id === nav.category)
   const tab = (item: (typeof CATEGORIES)[number]) => {
     const index = nav.categories.indexOf(item)
     const active = nav.category === item.id
@@ -243,6 +244,7 @@ export function CategoryBody({
           <Section title={studentMode ? (zh ? '初一专属学习入口' : 'Junior High Shortcuts') : t('navigation.workspace')}>
             {(studentMode
               ? [
+                  { href: '/partners', label: 'Learning Partners', icon: HeartHandshake },
                   { href: '/lab', label: '3D Lab', icon: Compass },
                   { href: '/learning/practice', label: 'Mistakes Mastery', icon: Target },
                   { href: '/books', label: 'Shenzhen Textbooks', icon: BookOpen },

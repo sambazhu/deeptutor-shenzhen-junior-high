@@ -114,14 +114,25 @@ export default function StudentWelcomeGuide({ onPick, disabled }: StudentWelcome
             微信台账已同步 · 包含 53 道错题库与深圳初一上册教材。点击下方卡片即可开始：
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowHelpModal(true)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-[var(--primary)] bg-[var(--accent)] hover:opacity-90 transition-opacity shrink-0 border border-[var(--border)]"
-        >
-          <HelpCircle size={14} />
-          <span>学习向导</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => router.push('/partners')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 transition-all border border-emerald-500/30 shadow-xs"
+            title="点击前往伴学伙伴列表，找呱呱专属伴学答疑"
+          >
+            <span>🐸 伴学伙伴「呱呱」</span>
+            <ArrowRight size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowHelpModal(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-[var(--primary)] bg-[var(--accent)] hover:opacity-90 transition-opacity border border-[var(--border)]"
+          >
+            <HelpCircle size={14} />
+            <span>学习向导</span>
+          </button>
+        </div>
       </div>
 
       {/* 四大学习场景核心大卡片 */}
