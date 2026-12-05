@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   Compass,
@@ -9,26 +9,70 @@ import {
   Sparkles,
   HelpCircle,
   X,
-  CheckCircle2,
   ArrowRight,
-  RotateCcw,
 } from 'lucide-react'
+import { apiFetch, apiUrl } from '@/lib/api'
 
 interface StudentWelcomeGuideProps {
   onPick: (prompt: string, kbs?: string[]) => void
   disabled?: boolean
 }
 
+interface KbListEntry {
+  name?: string
+  statistics?: {
+    raw_documents?: number
+  }
+  metadata?: {
+    last_indexed_count?: number
+  }
+}
+
 export default function StudentWelcomeGuide({ onPick, disabled }: StudentWelcomeGuideProps) {
   const router = useRouter()
   const [showHelpModal, setShowHelpModal] = useState(false)
+  const [wrongCount, setWrongCount] = useState<number | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    async function loadWrongbookCount() {
+      try {
+        const res = await apiFetch(apiUrl('/api/knowledge-bases/list'), { cache: 'no-store' })
+        if (!res.ok) return
+        const payload = await res.json()
+        const list: KbListEntry[] = Array.isArray(payload)
+          ? payload
+          : Array.isArray(payload?.knowledge_bases)
+            ? payload.knowledge_bases
+            : []
+        const wb = list.find((item) => item?.name === 'qiuyu-wrongbook')
+        if (!wb) return
+        const rawDocs = wb.statistics?.raw_documents ?? wb.metadata?.last_indexed_count
+        if (typeof rawDocs === 'number' && !cancelled) {
+          setWrongCount(Math.max(0, rawDocs - 1))
+        }
+      } catch {
+        // Non-fatal: keep fallback text when offline or unready
+      }
+    }
+    void loadWrongbookCount()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const wrongbookBadge = wrongCount !== null ? `已同步 ${wrongCount} 题` : '已同步错题库'
+  const wrongbookSubtitle =
+    wrongCount !== null
+      ? `微信台账已同步 · 包含 ${wrongCount} 道错题库与深圳初一上册教材。点击下方卡片即可开始：`
+      : '微信台账已同步 · 包含个人错题库与深圳初一上册教材。点击下方卡片即可开始：'
 
   const scenarios = [
     {
       id: 'wrongbook',
       title: '错题攻坚与变式',
-      badge: '已同步 53 题',
-      desc: '调取微信台账错题，出一道有理数或代数同类型变式题巩固消灭',
+      badge: wrongbookBadge,
+      desc: '调取微信台账最新错题，针对薄弱点出同类型初一变式题巩固',
       icon: Target,
       color: 'amber',
       action: () => {
@@ -51,28 +95,28 @@ export default function StudentWelcomeGuide({ onPick, disabled }: StudentWelcome
     },
     {
       id: 'textbook',
-      title: '深圳教材同步答疑',
-      badge: '44 本教材 PDF',
-      desc: '紧扣湘教版地理、北师大版数学等深圳七科教材，讲透核心考点与公式',
+      title: '期末核心考点速攻',
+      badge: '44 本深圳教材',
+      desc: '紧扣深圳初一上册期末范围，梳理生物、英语、语文、地理高频考点',
       icon: BookOpen,
       color: 'blue',
       action: () => {
         onPick(
-          '请结合深圳七年级上册教材，帮我梳理湘教版地理《认识地球：地球运动》的核心考点与易错题。',
-          ['sz-g7-geography-xj', 'sz-g7-math-bsd']
+          '请结合深圳七年级上册教材与我近期的错题，帮我梳理期末最容易丢分的核心考点清单（生物动植物类群/地理比例尺与地球运动/历史秦汉大一统），并用表格对比总结。',
+          ['sz-g7-biology-rj', 'sz-g7-geography-xj', 'sz-g7-history-tb']
         )
       },
     },
     {
       id: 'socratic',
-      title: '苏格拉底作业伴读',
-      badge: '启发不剧透',
-      desc: '发题目拍照或打字，老师一步步提问启发思路，绝不直接给答案',
+      title: '答题规范与苏格拉底伴读',
+      badge: '启发+写全步骤',
+      desc: '一步步启发思路，专练数学五步证明、历史材料分点与英语三单检查',
       icon: Sparkles,
       color: 'emerald',
       action: () => {
         onPick(
-          '我遇到了一道做不出来的题目，请作为我的苏格拉底辅导老师：不要直接告诉我答案，请一步一步提问启发我解题思路。题目如下：\n'
+          '我遇到了一道题目，请作为我的苏格拉底辅导老师：不要直接给答案，先一步步启发我思路，再帮我检查答题格式和步骤有没有漏点。题目如下：\n'
         )
       },
     },
@@ -80,24 +124,24 @@ export default function StudentWelcomeGuide({ onPick, disabled }: StudentWelcome
 
   const quickPills = [
     {
-      label: '📐 有理数错题变式题 2 道',
-      prompt: '请针对我错题本里的“有理数乘方与符号规律”，给我出 2 道易错变式选择题，并带解析。',
-      kbs: ['qiuyu-wrongbook'],
+      label: '📐 数学：线段动点/直线分类防漏解',
+      prompt: '请针对我错题本里的“点在直线上多解问题与线段双中点/动点证明五步链”，给我出 2 道期末典型变式题，先引导我画图再核对步骤。',
+      kbs: ['qiuyu-wrongbook', 'sz-g7-math-bsd'],
     },
     {
-      label: '🌍 湘教版地理：极昼极夜成因',
-      prompt: '请结合湘教版七年级地理教材，用直白的语言帮我讲讲：为什么南极圈内会出现极夜现象？',
-      kbs: ['sz-g7-geography-xj'],
+      label: '🧬 生物：动植物类群与细胞易错抽背',
+      prompt: '请结合人教版七年级生物教材（P49-76 动植物类群特征及细胞结构），按“易混点对比表 + 3 道期末抽背填空题”带我过一遍。',
+      kbs: ['qiuyu-wrongbook', 'sz-g7-biology-rj'],
     },
     {
-      label: '🔤 初一英语 Unit 1-3 重点单词',
-      prompt: '帮我整理初一上册英语 Unit 1-3 的核心高频考点单词和容易拼错的变形词汇清单。',
-      kbs: ['sz-g7-english-hj'],
+      label: '🔤 英语：三单/序数词与作文改错专练',
+      prompt: '请针对我期中英语丢分的“第三人称单数加 s、序数词拼写（如 ninth）以及高频拼写错误”，出一套 5 句微改错练习并带讲解。',
+      kbs: ['qiuyu-wrongbook', 'sz-g7-english-hj'],
     },
     {
-      label: '🔬 细胞质壁分离实验要点',
-      prompt: '请用表格总结“洋葱鳞片叶外表皮细胞质壁分离与复原”实验的操作步骤、试剂浓度和观察要点。',
-      kbs: ['sz-g7-biology-rj'],
+      label: '📜 历史/语文：材料三件套与邀请函格式',
+      prompt: '请帮我复习历史材料题“表态+分点理由+结合材料”三件套，并用一道例题带我默写语文应用文邀请函的标准格式骨架。',
+      kbs: ['qiuyu-wrongbook', 'sz-g7-history-tb', 'sz-g7-chinese-tb'],
     },
   ]
 
@@ -111,7 +155,7 @@ export default function StudentWelcomeGuide({ onPick, disabled }: StudentWelcome
             <span className="text-lg">👋</span>
           </h2>
           <p className="text-xs text-[var(--muted-foreground)] mt-1">
-            微信台账已同步 · 包含 53 道错题库与深圳初一上册教材。点击下方卡片即可开始：
+            {wrongbookSubtitle}
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -289,7 +333,7 @@ export default function StudentWelcomeGuide({ onPick, disabled }: StudentWelcome
                 <div className="space-y-0.5">
                   <h4 className="font-semibold text-sm">考前复习查漏补缺怎么做？</h4>
                   <p className="text-[var(--muted-foreground)]">
-                    点击「错题攻坚」，AI 会调取微信台账里积累的 52 道真题，给你出同难度的变式题巩固消灭；或者提问“帮我梳理湘教版地理考点”，权威教材秒查！
+                    点击「错题攻坚」，AI 会调取微信台账里积累的{wrongCount !== null ? ` ${wrongCount} 道` : ''}真实错题，给你出同难度的变式题巩固消灭；或者提问“帮我梳理生物/地理期末考点”，权威教材秒查！
                   </p>
                 </div>
               </div>
