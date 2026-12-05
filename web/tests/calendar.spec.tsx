@@ -60,6 +60,14 @@ beforeEach(() => {
       if (path === '/api/calendar/task-blocks') return Response.json({})
       if (path === '/api/calendar/layers')
         return Response.json({ workspace_id: '', reviews: [], automations: [], footprints: [] })
+      if (path === '/api/calendar/export.ics')
+        return new Response('BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/calendar; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="calendar.ics"',
+          },
+        })
       if (path === '/api/calendar/events' && init?.method === 'POST') {
         if (failSave) return Response.json({ detail: 'Save failed' }, { status: 500 })
         const fields = JSON.parse(String(init.body))
@@ -126,6 +134,43 @@ it('retains the editor draft when saving fails', async () => {
   expect(events).toHaveLength(0)
 })
 
+it('exports one calendar and all calendars from the rail', async () => {
+  const createObjectURL = vi.fn(() => 'blob:ics')
+  const revokeObjectURL = vi.fn()
+  const originalCreate = URL.createObjectURL
+  const originalRevoke = URL.revokeObjectURL
+  URL.createObjectURL = createObjectURL
+  URL.revokeObjectURL = revokeObjectURL
+  try {
+    mount()
+    fireEvent.click(await screen.findByRole('button', { name: 'Calendar options' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Export .ics' }))
+  await waitFor(() =>
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.some(
+          ([url]) =>
+            String(url).includes('/api/calendar/export.ics') && String(url).includes('calendar_id=default')
+        )
+    ).toBe(true)
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Export all calendars' }))
+  await waitFor(() =>
+    expect(
+      vi.mocked(fetch).mock.calls.some(([url]) => {
+        const value = String(url)
+        return value.includes('/api/calendar/export.ics') && !value.includes('calendar_id=')
+      })
+    ).toBe(true)
+  )
+    expect(createObjectURL).toHaveBeenCalled()
+  } finally {
+    URL.createObjectURL = originalCreate
+    URL.revokeObjectURL = originalRevoke
+  }
+})
+
 it('does not trigger calendar shortcuts while typing in the editor', async () => {
   mount()
   await waitFor(() => expect(screen.getByRole('button', { name: 'New event' })).toBeEnabled())
@@ -138,6 +183,55 @@ it('does not trigger calendar shortcuts while typing in the editor', async () =>
     fireEvent.keyDown(window, { key: 'w' })
   })
   expect(screen.getByRole('tab', { name: 'Week' })).toHaveAttribute('aria-selected', 'true')
+})
+
+it('jumps to a chosen month and year from the toolbar heading and toggles closed', async () => {
+  mount()
+  await waitFor(() => expect(screen.getByRole('button', { name: 'New event' })).toBeEnabled())
+  const heading = screen.getByRole('heading', { level: 2 })
+  const toggle = within(heading).getByRole('button')
+  fireEvent.click(toggle)
+  expect(screen.getByRole('dialog', { name: 'Calendar' })).toBeInTheDocument()
+  // Let AnchoredPopover attach its document pointerdown listener before toggling closed.
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  fireEvent.pointerDown(toggle)
+  fireEvent.click(toggle)
+  expect(screen.queryByRole('dialog', { name: 'Calendar' })).not.toBeInTheDocument()
+
+  fireEvent.click(toggle)
+  const dialog = within(screen.getByRole('dialog', { name: 'Calendar' }))
+  const currentYear = new Date().getFullYear()
+  const targetYear = currentYear + 14
+  fireEvent.click(dialog.getByRole('button', { name: String(currentYear) }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
+  fireEvent.click(dialog.getByRole('button', { name: String(targetYear) }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Feb' }))
+  expect(screen.queryByRole('dialog', { name: 'Calendar' })).not.toBeInTheDocument()
+  expect(heading).toHaveTextContent(`February ${targetYear}`)
+  await waitFor(() =>
+    expect(
+      vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes(`${targetYear}-`))
+    ).toBe(true)
+  )
+})
+
+it('picks a month and year from the mini calendar and keeps year synced when stepping', async () => {
+  mount()
+  await waitFor(() => expect(screen.getByRole('button', { name: 'New event' })).toBeEnabled())
+  const rail = within(screen.getByRole('complementary', { name: 'Calendar sidebar' }))
+  const currentYear = new Date().getFullYear()
+  const prevYear = currentYear - 1
+
+  fireEvent.click(rail.getByRole('button', { name: new RegExp(String(currentYear)) }))
+  fireEvent.click(rail.getByRole('button', { name: 'Previous year' }))
+  fireEvent.click(rail.getByRole('button', { name: 'Jan' }))
+  expect(rail.getByRole('grid', { name: `January ${prevYear}` })).toBeInTheDocument()
+
+  fireEvent.click(rail.getByRole('button', { name: `January ${prevYear}` }))
+  fireEvent.click(rail.getByRole('button', { name: 'Previous month' }))
+  expect(rail.getByRole('button', { name: String(prevYear - 1) })).toBeInTheDocument()
 })
 
 describe('calendar models', () => {

@@ -13,6 +13,7 @@ import {
   getSuggestions,
   reviewSuggestion,
   noteRequest,
+  exportNoteFlashcards,
   type NoteBlock,
   type NotePage,
   type NoteSummary,
@@ -24,11 +25,8 @@ import { browserStorage } from '@/shared/storage'
 import { useAuthStatus } from '@/hooks/useAuthStatus'
 import { researchOutline } from '../model/research'
 import type { NoteAsk, NoteEditorHandle } from './NoteEditor'
-import NotePageTree from './NotePageTree'
 import './note-workspace.css'
-import NotePageHead from './NotePageHead'
 import NoteTopBar, { type NoteSaveStatus } from './NoteTopBar'
-import NoteOutline from './NoteOutline'
 import { blockLineCenter } from './NoteThreadMarkers'
 import { foldIntoOrb } from '../model/fold-motion'
 import { useNoteThreads } from './useNoteThreads'
@@ -39,6 +37,9 @@ const Editor = dynamic(() => import('./NoteEditor'), {
   ssr: false,
   loading: () => <div className="dt-note-editor-loading" aria-hidden />,
 })
+const NotePageTree = dynamic(() => import('./NotePageTree'), { ssr: false })
+const NoteOutline = dynamic(() => import('./NoteOutline'), { ssr: false })
+const NotePageHead = dynamic(() => import('./NotePageHead'), { ssr: false })
 const SourcePicker = dynamic(() => import('./NoteSourcePicker'), { ssr: false })
 const FavoritesPicker = dynamic(() => import('./NoteFavoritesPicker'), { ssr: false })
 
@@ -482,18 +483,20 @@ export default function NoteWorkspace({
       editor.current?.setEditable(true)
     }
   }
-  const exportFile = async (format: 'md' | 'docx') => {
+  const exportFile = async (format: 'md' | 'docx' | 'anki') => {
     try {
       await flush()
       const doc = latest.current!
       const blob =
         format === 'docx'
           ? await exportCoWriterDocx({ title: doc.title, content: doc.content })
-          : new Blob([doc.content], { type: 'text/markdown' })
+          : format === 'anki'
+            ? await exportNoteFlashcards(doc.id)
+            : new Blob([doc.content], { type: 'text/markdown' })
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      link.download = `${doc.title || 'Note'}.${format}`
+      link.download = `${doc.title || 'Note'}.${format === 'anki' ? 'txt' : format}`
       link.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (err) {

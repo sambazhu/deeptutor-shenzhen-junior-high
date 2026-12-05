@@ -35,14 +35,14 @@ logger = logging.getLogger(__name__)
 _TOOL_CALLING_DISABLED_WARNING = (
     "Tool calling is disabled for {target}, but a visualization only reaches "
     "the canvas through the submit_visualization tool call. Enable it in "
-    "Settings → Models → LLM → Capabilities → Tool calling → Supported."
+    "Settings → Language models → Model capabilities → Tool calling → Supported."
 )
 _NO_PAYLOAD_TOOL_CALLING_DISABLED = (
     "No visualization was committed: tool calling is disabled for {target}, so "
     "the model could not call submit_visualization — the only way to hand a "
     "payload to the canvas. Local servers (LM Studio, Ollama, vLLM, llama.cpp) "
     "are opted out by default; declare the model as tool-capable in "
-    "Settings → Models → LLM → Capabilities → Tool calling → Supported, "
+    "Settings → Language models → Model capabilities → Tool calling → Supported, "
     "then run the visualization again."
 )
 _NO_PAYLOAD = (
@@ -92,7 +92,7 @@ class VisualizeCapability(TurnCapability):
     async def run(self, context: UnifiedContext, stream: StreamBus) -> None:
         request_config = validate_visualize_request_config(context.config_overrides)
         render_mode = request_config.render_mode
-        i18n = StatusI18n(self.name, context.language, module="visualize")
+        i18n = StatusI18n(self.name, context.status_language, module="visualize")
         registry = get_visualizer_registry()
 
         history_context = str(context.metadata.get("conversation_context_text", "") or "").strip()
@@ -168,8 +168,8 @@ class VisualizeCapability(TurnCapability):
         # Read the visualize budget instead of stating it here: a reasoning
         # model can spend most of one round on chain-of-thought, which truncated
         # the submit_visualization arguments mid-JSON and left a blank canvas
-        # with no error (#1546). The defaults are the values this call used to
-        # hardcode, so an untouched install behaves exactly as before.
+        # with no error (#1546). Each request is capped to the model's output
+        # limit, so the 32k default does not break models that stop at 16k.
         try:
             params = get_visualize_params()
         except Exception as exc:  # pragma: no cover - defensive config read
@@ -179,7 +179,7 @@ class VisualizeCapability(TurnCapability):
             language=context.language,
             max_rounds=5,
             temperature=params.get("temperature", 0.15),
-            max_tokens=params.get("max_tokens", 16000),
+            max_tokens=params.get("max_tokens", 32768),
             event_source=self.name,
             event_stage="generating",
             emit_result=False,
@@ -292,12 +292,13 @@ class VisualizeCapability(TurnCapability):
         from deeptutor.services.llm.config import get_llm_config
 
         if i18n is None:
-            i18n = StatusI18n(self.name, context.language, module="visualize")
+            i18n = StatusI18n(self.name, context.status_language, module="visualize")
         output_mode = "image" if render_type == "manim_image" else "video"
         request_config = MathAnimatorRequestConfig(
             output_mode=output_mode,  # type: ignore[arg-type]
             quality=visualize_config.quality,
             style_hint=visualize_config.style_hint,
+            enable_visual_review=visualize_config.enable_visual_review,
         )
 
         llm_config = get_llm_config()
@@ -307,6 +308,7 @@ class VisualizeCapability(TurnCapability):
             base_url=llm_config.base_url,
             api_version=llm_config.api_version,
             language=context.language,
+            enable_visual_review=request_config.enable_visual_review,
             trace_callback=self._build_trace_bridge(stream, i18n=i18n),
             workspace_output_dir=workspace.output_dir if workspace else None,
             workspace_root=workspace.root if workspace else None,

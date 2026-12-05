@@ -30,14 +30,12 @@ export default function ThemeScript() {
         } else if (stored === 'light') {
           // already clean
         } else {
-          // No stored preference: Default (snow) for light systems,
-          // Dark for prefers-color-scheme: dark.
+          // Missing, "system", or unrecognized: paint the OS palette for this
+          // load only. Do not freeze it into localStorage.
           if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
             document.documentElement.classList.add('dark');
-            localStorage.setItem('deeptutor-theme', 'dark');
           } else {
             document.documentElement.classList.add('theme-snow');
-            localStorage.setItem('deeptutor-theme', 'snow');
           }
         }
       } catch (e) {
@@ -52,6 +50,11 @@ export default function ThemeScript() {
         );
       } catch (e) {
         document.documentElement.setAttribute('${UI_LAYOUT_ATTRIBUTE}', '${DEFAULT_UI_LAYOUT}');
+      }
+      // Paint the Windows desktop frame before hydration and keep its marker
+      // on the document root across navigations.
+      if (/\\bOpenDeepTutor\\/\\S+\\s+\\(Windows(?:;|\\))/i.test(navigator.userAgent)) {
+        document.documentElement.dataset.desktopFrame = 'windows';
       }
     })();
   `;

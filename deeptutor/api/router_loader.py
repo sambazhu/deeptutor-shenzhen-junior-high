@@ -8,25 +8,15 @@ index disables deferral; OpenAPI expands every router before schema generation.
 from __future__ import annotations
 
 from copy import copy
-import hashlib
 from importlib import import_module
 import json
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, FastAPI
 from starlette.routing import BaseRoute, Match, Route, WebSocketRoute
 
-INDEX_PATH = Path(__file__).with_name("router_index.json")
-
-
-def source_fingerprint() -> str:
-    digest = hashlib.sha256()
-    root = Path(__file__).with_name("routers")
-    for path in sorted(root.rglob("*.py")):
-        digest.update(str(path.relative_to(root)).encode())
-        digest.update(path.read_bytes())
-    return digest.hexdigest()
+from deeptutor.api.router_index import INDEX_PATH, source_fingerprint
+from deeptutor.services.file_io import read_text
 
 
 async def _unreachable(*_args: Any) -> None:
@@ -94,7 +84,7 @@ class RouterLoader:
         self.index: dict[str, list[dict]] = {}
         if lazy:
             try:
-                index = json.loads(INDEX_PATH.read_text())
+                index = json.loads(read_text(INDEX_PATH))
                 if index["fingerprint"] == source_fingerprint():
                     self.index = index["routers"]
             except (OSError, ValueError, KeyError):

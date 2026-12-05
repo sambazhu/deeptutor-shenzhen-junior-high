@@ -34,6 +34,7 @@ export type CapabilityOnce = boolean;
 export type ClientSubmissionId = string | null;
 export type ConsultPartnerId = string | null;
 export type Content = string;
+export type CreateTarget = string | null;
 export type FollowupQuestionContext = {
   [k: string]: unknown;
 } | null;
@@ -42,6 +43,7 @@ export type KnowledgeBases = string[];
 export type Language = string | null;
 export type ModelId = string;
 export type ProfileId = string;
+export type ReasoningEffort = string | null;
 export type Answers = {
   [k: string]: string;
 } | null;
@@ -293,6 +295,7 @@ export interface StartTurnCommand {
   config?: Config;
   consult_partner_id?: ConsultPartnerId;
   content: Content;
+  create_target?: CreateTarget;
   followup_question_context?: FollowupQuestionContext;
   history_references?: HistoryReferences;
   knowledge_bases?: KnowledgeBases;
@@ -366,6 +369,7 @@ export interface Config {
 export interface LLMSelection {
   model_id: ModelId;
   profile_id: ProfileId;
+  reasoning_effort?: ReasoningEffort;
 }
 /**
  * An answer submitted from a mastery question card.

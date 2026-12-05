@@ -5,15 +5,18 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
   type RefObject,
 } from "react";
 import {
+  currentWorkspaceDraftLocation,
   saveWorkspaceDraft,
   readWorkspaceDraft,
   type WorkspaceDraft,
+  type WorkspaceDraftLocation,
 } from "@/lib/workspace-drafts";
 import {
   ArrowUp,
@@ -30,6 +33,7 @@ import {
   MessageSquare,
   Mic,
   Paperclip,
+  PencilRuler,
   Plug,
   Sparkles,
   Square,
@@ -46,7 +50,8 @@ import type { SelectedHistorySession } from "@/components/chat/HistorySessionPic
 import type { SelectedQuestionEntry } from "@/components/chat/QuestionBankPicker";
 import type { SelectedRecord } from "@/lib/notebook-selection-types";
 import type { LLMSelection } from "@/features/chat/model/protocol";
-import type { LLMOption } from "@/lib/llm-options";
+import { sameLLMSelection, type LLMOption } from "@/lib/llm-options";
+import { effectiveReasoningEffort } from "@/lib/reasoning-effort";
 import ChatSpaceMenu from "@/components/chat/space/ChatSpaceMenu";
 import type { SpaceMemoryFile } from "@/lib/space-items";
 import type { SelectedBookReference } from "@/lib/book-references";
@@ -60,12 +65,13 @@ import ComposerResources, {
 import KnowledgeSelector from "./KnowledgeSelector";
 import ModelSelector from "./ModelSelector";
 import styles from "./ChatComposer.module.css";
-import { ComposerTray, type TrayMode } from "./ComposerTray";
+import { ComposerTray, type TrayCreate, type TrayMode } from "./ComposerTray";
 import type { AnswerModeProps, PartnerLinkProps } from "./AnswerModeMenu";
 import type { LeadToken } from "./ComposerLead";
 import { modeIcon } from "./ComposerIcons";
 import type { ComposerResourceCatalog } from "@/hooks/useComposerResources";
 import type { ResourceSelection } from "@/features/chat/ChatStateAdapter";
+import { CREATE_KINDS, isCreationKind } from "@/lib/creations";
 
 import TaskLinkSelector from "@/components/tasks/TaskLinkSelector";
 import { useTaskBoard } from "@/lib/task-board-store";
@@ -85,6 +91,7 @@ type SpaceSelectionCounts = {
 };
 import type { ContextTreeItem } from "./ContextReferenceTree";
 import SelectedResources from "./SelectedResources";
+import ComposerKnowledgeChip from "./ComposerKnowledgeChip";
 import { knowledgeBaseRef } from "@/lib/knowledge-helpers";
 import { ComposerInput, type ComposerInputHandle } from "./ComposerInput";
 import { useVoiceRecorder } from "@/hooks/useVoiceRecorder";
@@ -92,6 +99,16 @@ import type { CapabilityDef } from "@/features/capabilities/presentation";
 import AttachmentProcessingStatus from "./AttachmentProcessingStatus";
 import { QuotedPassage } from "./QuotedPassage";
 import { isQuoteAttachment, quoteText } from "@/lib/quote-attachments";
+import {
+  answerSnippet,
+  isAnswerAttachment,
+  readAnswerAttachment,
+} from "@/features/chat/inline-answers/answer-attachment";
+import {
+  answerAnchorId,
+  questionAnchorId,
+  scrollToAnchor,
+} from "@/features/chat/inline-answers/context";
 import type { AttachmentProcessingItem } from "@/features/chat/selectors/attachment-processing";
 import Tooltip from "@/shared/ui/Tooltip";
 import { useCapabilityLabel } from "@/features/ui-layout/tokens";
@@ -275,6 +292,8 @@ export default memo(function ChatComposer({
   resourceCatalog,
   resourceSelection,
   onResourceSelectionChange,
+  createTarget = null,
+  onCreateTargetChange,
   agentsAvailable = true,
   onToggleMemoryFile,
   onSend,
@@ -304,6 +323,7 @@ export default memo(function ChatComposer({
   showCapabilityChip = true,
   docked = false,
   trayEnd,
+  modelSelectorInTray = false,
 }: {
   taskSessionId?: string | null;
   draftTaskIds?: string[];
@@ -426,6 +446,10 @@ export default memo(function ChatComposer({
   resourceCatalog?: ComposerResourceCatalog;
   resourceSelection?: ResourceSelection;
   onResourceSelectionChange?: (selection: ResourceSelection) => void;
+  /** Create mode: the artifact kind this conversation is authoring, or null.
+   *  Rendered (and its tray entry shown) only when a parent supplies both. */
+  createTarget?: string | null;
+  onCreateTargetChange?: (value: string | null) => void;
   /** Hide the My Agents reference entry (e.g. the quiz follow-up surface). */
   agentsAvailable?: boolean;
   onToggleMemoryFile: (file: SpaceMemoryFile) => void;
@@ -483,6 +507,8 @@ export default memo(function ChatComposer({
   docked?: boolean;
   /** A surface's own control at the far end of the tray (who answers). */
   trayEnd?: ReactNode;
+  /** Move the model and reasoning pickers into the tray bar. */
+  modelSelectorInTray?: boolean;
 }) {
   const { t } = useTranslation();
   const capabilityLabel = useCapabilityLabel();
@@ -510,6 +536,7 @@ export default memo(function ChatComposer({
   const CapIcon = activeCap.icon;
 
   const [hasContent, setHasContent] = useState(false);
+  const [requestedResourceKey, setRequestedResourceKey] = useState<string | undefined>(undefined);
   const [moreCapsOpen, setMoreCapsOpen] = useState(false);
   const [lastCapMenuOpen, setLastCapMenuOpen] = useState(capMenuOpen);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -526,19 +553,112 @@ export default memo(function ChatComposer({
   }, [onAddFiles]);
   const restoredDraftRef = useRef(false);
   const restoreFailedRef = useRef(false);
+  const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftDirtyRef = useRef(false);
+  const draftRevisionRef = useRef(0);
+  const draftLocationRef = useRef<WorkspaceDraftLocation | null>(null);
+  const draftTextRef = useRef("");
+  const interactedBeforeRestoreRef = useRef(false);
+  const restoreBaseRef = useRef<WorkspaceDraft | undefined | null>(null);
+  const suppressDraftSaveRef = useRef(false);
+
+  const draftWritesRef = useRef<Promise<void>>(Promise.resolve());
+  const enqueueDraftWrite = useCallback((write: () => Promise<void>) => {
+    const pending = draftWritesRef.current.catch(() => {}).then(write);
+    draftWritesRef.current = pending;
+    return pending;
+  }, []);
+
+  const collectDraft = useCallback(
+    (): WorkspaceDraft => ({
+      // Keep the last value in a ref: the imperative handle may already be
+      // detached when the unmount cleanup runs.
+      text: draftTextRef.current,
+      attachments: draftAttachmentsRef.current.map(
+        ({ filename, base64, mimeType }) => ({ filename, base64, mimeType }),
+      ),
+    }),
+    [],
+  );
+
+  const cancelDraftSave = useCallback(() => {
+    if (draftSaveTimerRef.current) {
+      clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
+    draftDirtyRef.current = false;
+  }, []);
+
+  const saveDraftInBackground = useCallback(async () => {
+    if (!draftDirtyRef.current) return;
+    const location = draftLocationRef.current;
+    if (!location) return;
+    const draft = collectDraft();
+    draftDirtyRef.current = false;
+    try {
+      await enqueueDraftWrite(async () => {
+      if (restoreFailedRef.current) {
+        // The stored draft never reached the composer; merge instead of
+        // overwriting it with only what was typed after the failure.
+        if (restoreBaseRef.current === null) {
+          restoreBaseRef.current = await readWorkspaceDraft(
+            location.workspaceId,
+            location.pathname,
+          );
+        }
+        const base = restoreBaseRef.current;
+        await saveWorkspaceDraft(
+          {
+            text: [base?.text, draft.text].filter(Boolean).join("\n"),
+            attachments: [...(base?.attachments ?? []), ...draft.attachments],
+          },
+          location.workspaceId,
+          location.pathname,
+        );
+      } else {
+        await saveWorkspaceDraft(draft, location.workspaceId, location.pathname);
+      }
+      });
+    } catch (error) {
+      draftDirtyRef.current = true;
+      console.warn("[ChatComposer] workspace draft autosave failed", error);
+    }
+  }, [collectDraft, enqueueDraftWrite]);
+
+  const scheduleDraftSave = useCallback(() => {
+    if (!restoredDraftRef.current && !restoreFailedRef.current) return;
+    draftDirtyRef.current = true;
+    if (draftSaveTimerRef.current) clearTimeout(draftSaveTimerRef.current);
+    draftSaveTimerRef.current = setTimeout(() => {
+      draftSaveTimerRef.current = null;
+      void saveDraftInBackground();
+    }, 500);
+  }, [saveDraftInBackground]);
   useEffect(() => {
     let alive = true;
-    const restore = readWorkspaceDraft();
+    const location = currentWorkspaceDraftLocation();
+    draftLocationRef.current = location;
+    const restore = readWorkspaceDraft(location.workspaceId, location.pathname);
     if (!restoredDraftRef.current) {
       void restore
         .then((draft) => {
           if (!alive || restoredDraftRef.current) return;
           restoredDraftRef.current = true;
-          if (!draft) return;
+          if (!draft) {
+            if (interactedBeforeRestoreRef.current) scheduleDraftSave();
+            return;
+          }
           const current = inputHandleRef.current?.getValue() || "";
-          inputHandleRef.current?.setValue(
-            current ? `${draft.text}\n${current}` : draft.text,
-          );
+          const restoredText = current ? `${draft.text}\n${current}` : draft.text;
+          draftTextRef.current = restoredText;
+          // Restoring is not user input; don't queue a save that would write
+          // the draft straight back to storage.
+          suppressDraftSaveRef.current = true;
+          inputHandleRef.current?.setValue(restoredText);
+          queueMicrotask(() => {
+            suppressDraftSaveRef.current = false;
+          });
+          if (interactedBeforeRestoreRef.current) scheduleDraftSave();
           const files = draft.attachments
             .filter((item) => item.base64)
             .map((item) => {
@@ -560,17 +680,10 @@ export default memo(function ChatComposer({
           );
         });
     }
-    const collectDraft = () => ({
-      text: inputHandleRef.current?.getValue() || "",
-      attachments: draftAttachmentsRef.current.map(
-        ({ filename, base64, mimeType }) => ({ filename, base64, mimeType }),
-      ),
-    });
     // The stored draft never made it into the composer, so saving the composer
     // as-is could clobber it. Skip when nothing new was typed; otherwise merge
     // the new input on top of the stored draft. If even the re-read fails,
     // reject the switch (as on main) instead of losing the new input.
-    let storedDraft: WorkspaceDraft | undefined | null = null;
     const saveAfterFailedRestore = () => {
       restoreFailedRef.current = true;
       const draft = collectDraft();
@@ -579,31 +692,91 @@ export default memo(function ChatComposer({
         saveWorkspaceDraft({
           text: [stored?.text, draft.text].filter(Boolean).join("\n"),
           attachments: [...(stored?.attachments ?? []), ...draft.attachments],
-        });
+        }, location.workspaceId, location.pathname);
       // Re-read only once per mount so a retried switch merges the original
-      // stored draft instead of re-appending the composer to itself.
-      if (storedDraft !== null) return merge(storedDraft);
-      return readWorkspaceDraft().then((stored) => {
-        storedDraft = stored ?? { text: "", attachments: [] };
-        return merge(stored);
+      // stored draft instead of re-appending the composer to itself. Autosave
+      // shares the same cache: it may already have written base + typed text.
+      if (restoreBaseRef.current !== null) return merge(restoreBaseRef.current);
+      return readWorkspaceDraft(location.workspaceId, location.pathname).then((stored) => {
+        restoreBaseRef.current = stored ?? { text: "", attachments: [] };
+        return merge(restoreBaseRef.current);
       });
     };
     const save = (event: Event) => {
       (event as CustomEvent<Promise<void>[]>).detail.push(
-        restoreFailedRef.current
-          ? saveAfterFailedRestore()
-          : restore.then(
-              () => saveWorkspaceDraft(collectDraft()),
-              saveAfterFailedRestore,
-            ),
+        enqueueDraftWrite(async () => {
+          // The switch (and any draft transfer before navigation) must wait
+          // for older autosaves, including their asynchronous identity reads.
+          await restore.catch(() => { restoreFailedRef.current = true; });
+          const revision = draftRevisionRef.current;
+          if (restoreFailedRef.current) {
+            await saveAfterFailedRestore();
+          } else {
+            await saveWorkspaceDraft(collectDraft(), location.workspaceId, location.pathname);
+          }
+          // A successful switch already persisted this revision. Do not let
+          // unmount restore a source draft that beforeNavigate just moved.
+          // If the user typed while the save ran, keep that newer input dirty.
+          if (draftRevisionRef.current === revision) cancelDraftSave();
+        }),
       );
     };
     window.addEventListener("deeptutor:before-workspace-switch", save);
     return () => {
       alive = false;
       window.removeEventListener("deeptutor:before-workspace-switch", save);
+      if (draftSaveTimerRef.current) {
+        clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+      }
+      if (!draftDirtyRef.current) return;
+      if (restoredDraftRef.current || restoreFailedRef.current) {
+        void saveDraftInBackground();
+        return;
+      }
+      // The composer unmounted before the stored draft arrived. Merge it with
+      // whatever was typed so neither side is lost.
+      void enqueueDraftWrite(async () => {
+        let draft: WorkspaceDraft | undefined;
+        try {
+          draft = await restore;
+        } catch {
+          if (draftDirtyRef.current) await saveAfterFailedRestore();
+          return;
+        }
+        if (!draftDirtyRef.current) return;
+        const current = collectDraft();
+        await saveWorkspaceDraft({
+          text: [draft?.text, current.text].filter(Boolean).join("\n"),
+          attachments: [...(draft?.attachments ?? []), ...current.attachments],
+        }, location.workspaceId, location.pathname);
+      }).catch((error) => {
+        console.warn("[ChatComposer] could not preserve draft after unmount", error);
+      });
     };
-  }, []);
+  }, [cancelDraftSave, collectDraft, enqueueDraftWrite, saveDraftInBackground, scheduleDraftSave]);
+
+  // Attachments are part of the same draft. Their signature is a cheap way to
+  // react to add/remove without re-saving on every parent render.
+  const attachmentSignature = attachments
+    .map((item) => `${item.filename}:${item.base64?.length ?? 0}:${item.mimeType ?? ""}`)
+    .join("|");
+  const attachmentsInitializedRef = useRef(false);
+  useEffect(() => {
+    if (!attachmentsInitializedRef.current) {
+      attachmentsInitializedRef.current = true;
+      return;
+    }
+    if (suppressDraftSaveRef.current) return;
+    draftRevisionRef.current += 1;
+    if (!restoredDraftRef.current && !restoreFailedRef.current) {
+      interactedBeforeRestoreRef.current = true;
+      draftDirtyRef.current = true;
+      return;
+    }
+    draftLocationRef.current = currentWorkspaceDraftLocation();
+    scheduleDraftSave();
+  }, [attachmentSignature, scheduleDraftSave]);
   if (lastCapMenuOpen !== capMenuOpen) {
     setLastCapMenuOpen(capMenuOpen);
     if (!capMenuOpen) setMoreCapsOpen(false);
@@ -690,13 +863,97 @@ export default memo(function ChatComposer({
     [onSelectCapability, setMoreCapsOpen],
   );
 
+  // The model backing the effort selector: the conversation's selection,
+  // falling back to the account default exactly like ModelSelector renders.
+  const effortModelOption = useMemo(
+    () =>
+      llmOptions.find((option) =>
+        sameLLMSelection(option, llmSelection ?? activeLLMDefault),
+      ) ?? null,
+    [llmOptions, llmSelection, activeLLMDefault],
+  );
+
+  // Switching models drops any reasoning-effort override: the new model may
+  // not support the stored level, and #641's contract is that only values
+  // the selected model supports are sent.
+  const handleSelectLLM = useCallback(
+    (selection: LLMSelection | null) => {
+      onSelectLLM(
+        selection
+          ? { profile_id: selection.profile_id, model_id: selection.model_id }
+          : null,
+      );
+    },
+    [onSelectLLM],
+  );
+
+  const handleSelectReasoningEffort = useCallback(
+    (effort: string | null) => {
+      const base = llmSelection ?? activeLLMDefault;
+      if (!base) return;
+      onSelectLLM(
+        effort
+          ? {
+              profile_id: base.profile_id,
+              model_id: base.model_id,
+              reasoning_effort: effort,
+            }
+          : { profile_id: base.profile_id, model_id: base.model_id },
+      );
+    },
+    [llmSelection, activeLLMDefault, onSelectLLM],
+  );
+
+  const handleSelectModelReasoning = useCallback(
+    (selection: LLMSelection, effort: string | null) => {
+      onSelectLLM(
+        effort
+          ? {
+              profile_id: selection.profile_id,
+              model_id: selection.model_id,
+              reasoning_effort: effort,
+            }
+          : {
+              profile_id: selection.profile_id,
+              model_id: selection.model_id,
+            },
+      );
+    },
+    [onSelectLLM],
+  );
+
+  // A persisted override the selected model no longer supports (#641 —
+  // e.g. a saved `xhigh` after the catalog restricts the model to
+  // low/high) is dropped from the conversation's selection once the model
+  // options are loaded, reusing the selector's own onChange persist path.
+  // While the option is still unresolved (loading, or the catalog no
+  // longer lists the profile) nothing is cleared, so a legit value
+  // survives startup; the send path instead omits an override it cannot
+  // validate.
+  useEffect(() => {
+    const override = llmSelection?.reasoning_effort;
+    if (!override || !effortModelOption) return;
+    if (effectiveReasoningEffort(effortModelOption, override)) return;
+    handleSelectReasoningEffort(null);
+  }, [llmSelection, effortModelOption, handleSelectReasoningEffort]);
+
   // Functional-update form keeps `handleInputChange` identity stable across
   // every keystroke (no `hasContent` in deps), so the memoized ComposerInput
   // doesn't get re-rendered just because we observed a content-empty toggle.
   const handleInputChange = useCallback((val: string) => {
+    draftTextRef.current = val;
     const next = !!val.trim();
     setHasContent((prev) => (prev === next ? prev : next));
-  }, []);
+    if (suppressDraftSaveRef.current) return;
+    draftRevisionRef.current += 1;
+    if (!restoredDraftRef.current && !restoreFailedRef.current) {
+      interactedBeforeRestoreRef.current = true;
+      draftDirtyRef.current = true;
+      return;
+    }
+    draftLocationRef.current = currentWorkspaceDraftLocation();
+    scheduleDraftSave();
+  }, [scheduleDraftSave]);
 
   const doSend = useCallback(
     (content: string) => {
@@ -708,11 +965,24 @@ export default memo(function ChatComposer({
         return false;
       }
       onSend(content);
-      if (!restoreFailedRef.current) {
-        void saveWorkspaceDraft({ text: "", attachments: [] }).catch(() => {});
+      if (restoredDraftRef.current && !restoreFailedRef.current) {
+        const location = draftLocationRef.current ?? currentWorkspaceDraftLocation();
+        void enqueueDraftWrite(() => saveWorkspaceDraft(
+          { text: "", attachments: [] },
+          location.workspaceId,
+          location.pathname,
+        )).catch(() => {});
       }
       setHasContent(false);
+      // Suppress the draft save that the clear below would otherwise queue:
+      // the message is sent, so there is nothing left to restore.
+      suppressDraftSaveRef.current = true;
       inputHandleRef.current?.clear();
+      draftTextRef.current = "";
+      queueMicrotask(() => {
+        suppressDraftSaveRef.current = false;
+      });
+      cancelDraftSave();
       // Sending can move focus to the button or rerender the empty-state
       // composer into the conversation layout. Restore it after that update
       // so the user can keep typing, including after switching back to the tab.
@@ -720,7 +990,7 @@ export default memo(function ChatComposer({
       return true;
     },
     [awaitingUserReply, capabilityConfigConfirmed, capabilityNeedsConfig,
-      focusTextarea, isStreaming, onRequestConfigConfirm, onSend],
+      cancelDraftSave, enqueueDraftWrite, focusTextarea, isStreaming, onRequestConfigConfirm, onSend],
   );
 
   const { board: taskBoard } = useTaskBoard();
@@ -797,7 +1067,7 @@ export default memo(function ChatComposer({
   // One selection summary for files, references, and conversation resources.
   const contextTreeItems: ContextTreeItem[] = [
     // Quotes are drawn as passages above the input, not listed as files.
-    ...attachments.flatMap((file, index): ContextTreeItem[] => isQuoteAttachment(file) ? [] : [{key:`file-${index}`, icon:Paperclip, kind:t("Attach files"),label:file.filename,thumbnailUrl:file.type === "image" ? file.previewUrl : undefined,onClick:()=>onPreviewAttachment?.(index),onRemove:()=>onRemoveAttachment(index)}]),
+    ...attachments.flatMap((file, index): ContextTreeItem[] => isQuoteAttachment(file) || isAnswerAttachment(file) ? [] : [{key:`file-${index}`, icon:Paperclip, kind:t("Attach files"),label:file.filename,thumbnailUrl:file.type === "image" ? file.previewUrl : undefined,onClick:()=>onPreviewAttachment?.(index),onRemove:()=>onRemoveAttachment(index)}]),
     ...selectedKnowledgeBases.map((id): ContextTreeItem => ({key:`kb-${id}`,icon:Database,kind:t("Knowledge"),label:knowledgeBases.find(kb=>knowledgeBaseRef(kb)===id)?.name || id,onRemove:()=>onToggleKB(id)})),
     ...selectedBookReferences.map((book): ContextTreeItem => ({
       key: `book-${book.bookId}`,
@@ -863,6 +1133,12 @@ export default memo(function ChatComposer({
     })),
   ];
 
+  const selectedKnowledgeNames = selectedKnowledgeBases.map(
+    (id) => knowledgeBases.find((kb) => knowledgeBaseRef(kb) === id)?.name || id,
+  );
+  // The selected knowledge bases live beside the Resources trigger now, so
+  // they no longer consume a row above the textarea.
+  const contextChips = contextTreeItems.filter((item) => !item.key.startsWith("kb-"));
   // The mode, skills and connectors from the tray open the message itself
   // instead of joining the attachments: they say how to answer, not what to
   // read. The mode goes first, the way a command would.
@@ -881,7 +1157,37 @@ export default memo(function ChatComposer({
   const trayMode: TrayMode | undefined = modeInTray
     ? { capabilities, value: activeCap.value, onChange: handleSelectCapability }
     : undefined;
+  // Create mode's own chip reads "Create Skill" / "Create Persona" and comes
+  // before even the mode token: picking a kind already forced the mode back
+  // to plain chat (see `trayCreate.onChange`), so the two never coexist, but
+  // this keeps the ordering right the instant a mode is chosen afterwards —
+  // which itself clears create mode (`onSelectCapability` in the parent).
+  const createKindDef = isCreationKind(createTarget) ? CREATE_KINDS[createTarget] : null;
+  const createToken: LeadToken[] =
+    onCreateTargetChange && createKindDef
+      ? [
+          {
+            key: `create:${createKindDef.kind}`,
+            icon: PencilRuler,
+            kind: t("Create"),
+            prefix: t("Create"),
+            label: t(createKindDef.labelKey),
+            onRemove: () => onCreateTargetChange(null),
+          },
+        ]
+      : [];
+  const trayCreate: TrayCreate | undefined = onCreateTargetChange
+    ? {
+        value: createTarget,
+        onChange: (kind) => {
+          onCreateTargetChange(kind);
+          // Create mode only makes sense on the plain chat loop.
+          if (kind) handleSelectCapability("");
+        },
+      }
+    : undefined;
   const leadTokens: LeadToken[] = [
+    ...createToken,
     ...modeToken,
     ...(resourceSelection && onResourceSelectionChange
       ? [
@@ -1051,13 +1357,34 @@ export default memo(function ChatComposer({
     });
   }
 
+  const trayEndContent = modelSelectorInTray ? (
+    <div className="dt-tray-menu is-end flex min-w-0 items-center gap-0.5">
+      {trayEnd}
+      <ModelSelector
+        compact
+        options={llmOptions}
+        activeDefault={activeLLMDefault}
+        value={llmSelection}
+        loading={llmOptionsLoading}
+        error={llmOptionsError}
+        onChange={handleSelectLLM}
+        onSelectReasoning={handleSelectModelReasoning}
+        onRefresh={onRefreshLLMOptions}
+      />
+    </div>
+  ) : trayEnd;
+  const composerAnswers = attachments.flatMap((file, index) => {
+    const payload = readAnswerAttachment(file);
+    return payload ? [{ payload, index }] : [];
+  });
+
   return (
     <div
       ref={composerRef}
       className={`relative ${spaceMenuOpen || personaSelectorOpen ? "z-[61]" : "z-20"} mx-auto w-full shrink-0 ${
         // Docked in a pane: the pane is the frame, so the composer keeps a
         // narrow margin instead of the page's wide gutter.
-        docked ? "px-3 pb-3 pt-1" : `px-6 pb-5 ${hasMessages ? "pt-1 max-w-[960px]" : "max-w-[768px]"}`
+        docked ? "px-3 pb-3 pt-1" : `px-6 pb-7 ${hasMessages ? "pt-1 max-w-[960px]" : "max-w-[768px]"}`
       }`}
       style={{
         transition: "max-width 650ms cubic-bezier(0.16, 1, 0.3, 1)",
@@ -1106,6 +1433,45 @@ export default memo(function ChatComposer({
           />
 
           {inputHeader}
+          {composerAnswers.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5 px-3 pt-2">
+              {composerAnswers.map(({ payload, index }) => (
+                <span
+                  key={`answer-${index}`}
+                  id={answerAnchorId(undefined, payload.question_id)}
+                  className="inline-flex max-w-full items-start gap-1 rounded-lg border border-[var(--border)]/70 bg-[var(--secondary)] px-2 py-1 text-[12px] text-[var(--foreground)]"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      scrollToAnchor(
+                        questionAnchorId(
+                          payload.source_message_id,
+                          payload.question_id,
+                        ),
+                      )
+                    }
+                    className="min-w-0 text-left hover:underline"
+                  >
+                    <span className="block max-w-[280px] truncate text-[10.5px] leading-tight text-[var(--muted-foreground)]">
+                      {payload.question || payload.question_id}
+                    </span>
+                    <span className="block max-w-[280px] truncate">
+                      {answerSnippet(payload.answer)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("Remove")}
+                    onClick={() => onRemoveAttachment(index)}
+                    className="shrink-0 rounded p-0.5 text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--foreground)]"
+                  >
+                    <X size={12} strokeWidth={2} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
           {attachments.map((file, index) =>
             isQuoteAttachment(file) ? (
               <QuotedPassage
@@ -1115,7 +1481,7 @@ export default memo(function ChatComposer({
               />
             ) : null,
           )}
-          <SelectedResources items={contextTreeItems}/>
+          <SelectedResources items={contextChips}/>
           <AttachmentProcessingStatus items={attachmentProcessing} />
           {inputFooter}
           <ComposerInput
@@ -1154,7 +1520,7 @@ export default memo(function ChatComposer({
             replyLanguageDisabled={replyLanguageDisabled}
             onReplyLanguageChange={onReplyLanguageChange}
             languagePickerBelow={!hasMessages && !docked}
-            placeholder={inputPlaceholder}
+            placeholder={inputPlaceholder ?? (createKindDef ? t(createKindDef.placeholderKey) : undefined)}
             placeholderCompletion={inputPlaceholderCompletion}
             minHeight={hasMessages || docked ? 28 : 64}
             lead={leadTokens}
@@ -1183,8 +1549,12 @@ export default memo(function ChatComposer({
                     selectedCount={contextTreeItems.length}
                     items={resourceItems}
                     open={spaceMenuOpen}
-                    onOpenChange={onSetSpaceMenuOpen}
-                    onBack={() => {}}
+                    requestedKey={requestedResourceKey}
+                    onOpenChange={(open) => {
+                      onSetSpaceMenuOpen(open);
+                      if (!open) setRequestedResourceKey(undefined);
+                    }}
+                    onBack={() => setRequestedResourceKey(undefined)}
                     triggerRef={spaceBtnRef}
                     panelRef={spaceMenuRef}
                     materials={(query) => (
@@ -1214,6 +1584,21 @@ export default memo(function ChatComposer({
                     )}
                   />
                 }
+
+                {selectedKnowledgeNames.length > 0 ? (
+                  <ComposerKnowledgeChip
+                    names={selectedKnowledgeNames}
+                    onOpen={() => {
+                      setRequestedResourceKey("knowledge");
+                      onSetSpaceMenuOpen(true);
+                    }}
+                    onRemove={
+                      selectedKnowledgeBases.length === 1 && onToggleKB
+                        ? () => onToggleKB(selectedKnowledgeBases[0])
+                        : undefined
+                    }
+                  />
+                ) : null}
 
                 {showCapabilityChip && !modeInTray && (
                   <div className="relative min-w-0 max-w-full">
@@ -1343,15 +1728,18 @@ export default memo(function ChatComposer({
               </div>
 
               <div className={styles.actions}>
-                <ModelSelector
-                  options={llmOptions}
-                  activeDefault={activeLLMDefault}
-                  value={llmSelection}
-                  loading={llmOptionsLoading}
-                  error={llmOptionsError}
-                  onChange={onSelectLLM}
-                  onRefresh={onRefreshLLMOptions}
-                />
+                {!modelSelectorInTray ? (
+                  <ModelSelector
+                    options={llmOptions}
+                    activeDefault={activeLLMDefault}
+                    value={llmSelection}
+                    loading={llmOptionsLoading}
+                    error={llmOptionsError}
+                    onChange={handleSelectLLM}
+                    onSelectReasoning={handleSelectModelReasoning}
+                    onRefresh={onRefreshLLMOptions}
+                  />
+                ) : null}
 
                 {contextBudget ? <ContextBudgetChip budget={contextBudget} /> : null}
 
@@ -1443,7 +1831,7 @@ export default memo(function ChatComposer({
             </div>
           </div>
         </div>
-        {trayMode || (resourceCatalog && resourceSelection && onResourceSelectionChange) || answerMode || partnerLinks || trayEnd ? (
+        {trayMode || (resourceCatalog && resourceSelection && onResourceSelectionChange) || trayCreate || answerMode || partnerLinks || trayEnd || modelSelectorInTray ? (
           <ComposerTray
             controls={controls}
             placement={hasMessages || docked ? "up" : "down"}
@@ -1453,9 +1841,10 @@ export default memo(function ChatComposer({
                 ? { catalog: resourceCatalog, selection: resourceSelection, onChange: onResourceSelectionChange }
                 : undefined
             }
+            create={trayCreate}
             partners={partnerLinks}
             answer={answerMode}
-            end={trayEnd}
+            end={trayEndContent}
           />
         ) : null}
       </div>

@@ -24,6 +24,7 @@ import {
   Copy,
   AlertCircle,
   Database,
+  Link2,
   Loader2,
   MessageSquare,
   Pencil,
@@ -32,7 +33,6 @@ import {
   Square,
   UserRound,
   UsersRound,
-  Volume2,
   X,
   Trash2,
   type LucideIcon,
@@ -41,26 +41,39 @@ import { useTranslation } from "react-i18next";
 import type { SelectedHistorySession } from "@/components/chat/HistorySessionPicker";
 import type { SelectedQuestionEntry } from "@/components/chat/QuestionBankPicker";
 import { ActivityFold, FoldCaret } from "@/components/activity";
+import { LearningText } from "@/components/common/LearningText";
 import AssistantResponse from "@/components/common/AssistantResponse";
 import {
   InlineFileCardProvider,
   mergeGeneratedFiles,
+  unlinkedGeneratedFiles,
 } from "@/components/common/InlineFileCard";
 import Tooltip from "@/shared/ui/Tooltip";
 import type {
   MessageAttachment,
   MessageRequestSnapshot,
 } from "@/features/chat/ChatStateAdapter";
-import { apiFetch, apiUrl } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
 import { notify } from "@/lib/notifications";
 import { docIconFor } from "@/lib/doc-attachments";
+import { imageSrcForAttachment } from "./attachment-media";
 import { isQuoteAttachment, quoteText } from "@/lib/quote-attachments";
-import { QUOTE_RULE_CLASS } from "@/components/chat/home/QuotedPassage";
-import { useVoiceAutoplay } from "@/hooks/useVoiceAutoplay";
 import {
-  SPEECH_PLAYBACK_FAILURE_MESSAGE,
-  SPEECH_TIMEOUT_MESSAGE,
-} from "@/lib/voice-settings";
+  answerSnippet,
+  isAnswerAttachment,
+  readAnswerAttachment,
+} from "@/features/chat/inline-answers/answer-attachment";
+import {
+  answerAnchorId,
+  questionAnchorId,
+  scrollToAnchor,
+} from "@/features/chat/inline-answers/context";
+import { QUOTE_RULE_CLASS } from "@/components/chat/home/QuotedPassage";
+
+import { PlayAudioButton } from "@/components/voice/SpeechButton";
+export { PlayAudioButton } from "@/components/voice/SpeechButton";
+import { activeWorkspaceId } from "@/lib/workspace-scope";
+import { useVoicePlaybackRate, VOICE_PLAYBACK_RATES } from "@/hooks/useVoicePlaybackRate";
 import { extractMathAnimatorResult } from "@/lib/math-animator-types";
 import { extractVideoLessonResult } from "@/lib/video-lesson-types";
 import {
@@ -72,6 +85,8 @@ import { extractVisualizeResult } from "@/lib/visualize-types";
 import type { StreamEvent } from "@/features/chat/model/protocol";
 import { hasVisibleMarkdownContent } from "@/lib/markdown-display";
 import type { SelectedBookReference } from "@/lib/book-references";
+import type { SessionSummary } from "@/lib/session-api";
+import MessageThreadMarker from "./MessageThreadMarker";
 import { buildVisiblePath, type SiblingInfo } from "@/lib/message-branches";
 import { turnAnchorKey } from "@/lib/chat-outline";
 import { readingPassageHref } from "@/lib/reading-citations";
@@ -94,10 +109,9 @@ import {
   type MasteryAnswerRejection,
   type MasteryQuestion,
 } from "@/lib/mastery-question";
-import { SetupCredentialCard } from "@/components/chat/home/SetupCredentialCard";
 import { extractSetupCredential } from "@/lib/setup-signals";
-import { PartnerDraftCard } from "@/components/chat/home/PartnerDraftCard";
 import { extractPartnerDraft } from "@/lib/partner-draft";
+import { extractCreationDraft } from "@/lib/creation-draft";
 import { extractMasteryHandoffs } from "@/lib/mastery-handoff";
 import ContextReferenceTree, {
   type ContextTreeItem,
@@ -122,6 +136,21 @@ import {
   researchFollowupStatus,
 } from "@/lib/deep-research-report";
 
+const PartnerDraftCard = dynamic(
+  () => import("@/components/chat/home/PartnerDraftCard").then(module => module.PartnerDraftCard),
+  { ssr: false },
+);
+const CreationDraftCard = dynamic(
+  () => import("@/components/chat/home/CreationDraftCard").then(module => module.CreationDraftCard),
+  { ssr: false },
+);
+const SetupCredentialCard = dynamic(
+  () => import("@/components/chat/home/SetupCredentialCard").then(module => module.SetupCredentialCard),
+  { ssr: false },
+);
+
+const GeneratedFileCardList = dynamic(() => import("./GeneratedFileCardList"), { ssr: false });
+
 const MathAnimatorViewer = dynamic(
   () => import("@/components/math-animator/MathAnimatorViewer"),
   { ssr: false },
@@ -131,6 +160,10 @@ const MasteryQuestionCard = dynamic(
 );
 const MasterySourcePresentation = dynamic(
   () => import("@/components/chat/home/MasterySourcePresentation").then(module => module.MasterySourcePresentation),
+  { ssr: false },
+);
+const MasterySourcePages = dynamic(
+  () => import("@/components/chat/home/MasterySourcePresentation").then(module => module.MasterySourcePages),
   { ssr: false },
 );
 const MasteryHandoffCards = dynamic(
@@ -168,6 +201,7 @@ interface ChatMessageItem {
   /** The server never accepted this submission (#1594) — rendered as an
    *  unsent message, not an ordinary sent one. */
   failedSubmission?: boolean;
+  failedSubmissionNoLlmAccess?: boolean;
   failedSubmissionNeedsReview?: boolean;
   orphanedFailedTurn?: OrphanedFailedTurn;
 }
@@ -399,9 +433,10 @@ function SentMidTurn({ messages }: { messages: string[] }) {
       {messages.map((text, index) => (
         <div
           key={index}
+          dir="auto"
           className="max-w-[85%] whitespace-pre-wrap rounded-2xl bg-[var(--secondary)] px-3.5 py-2 text-[13.5px] leading-relaxed text-[var(--foreground)]"
         >
-          {text}
+          <LearningText size={13.5}>{text}</LearningText>
         </div>
       ))}
     </div>
@@ -464,6 +499,8 @@ function buildMessageBlocks(
     if (
       (segment.kind === "ask_user" && !segment.data.resolved) ||
       segment.kind === "mastery_question" ||
+      // A presented lesson page is part of the lesson, not working-out.
+      segment.kind === "source_view" ||
       // The learner's own words are conversation, not working-out to fold.
       segment.kind === "user_input"
     ) {
@@ -514,180 +551,38 @@ export function getModeBadgeLabel(capability?: string | null): string {
     .join(" ");
 }
 
-function imageSrcForAttachment(attachment: MessageAttachment): string | null {
-  if (attachment.url) {
-    if (
-      attachment.url.startsWith("http") ||
-      attachment.url.startsWith("blob:") ||
-      attachment.url.startsWith("data:")
-    ) {
-      return attachment.url;
-    }
-    return apiUrl(attachment.url);
-  }
-
-  const base64 = attachment.base64?.trim();
-  if (!base64) return null;
-  if (base64.startsWith("data:")) return base64;
-  return `data:${attachment.mime_type || "image/png"};base64,${base64}`;
-}
-
-/** Format a byte count for a file card subtitle (e.g. "14 KB"). */
-function formatFileSize(bytes?: number): string {
-  if (!bytes || bytes <= 0) return "";
-  const units = ["B", "KB", "MB", "GB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`;
-}
-
-/** "DeepTutor_Introduction.pdf" → "DeepTutor Introduction" — the card title
- * reads like a document name; the extension already shows in the subtitle. */
-function humanizeFilename(filename: string): string {
-  const stem = filename.replace(/\.[A-Za-z0-9]{1,8}$/, "");
-  return (
-    stem
-      .replace(/[_-]+/g, " ")
-      .replace(/\s{2,}/g, " ")
-      .trim() || filename
-  );
-}
-
 /**
  * Files the assistant produced this turn (exec/code/media artifacts),
  * rendered as openable cards under the message — click to open in the Viewer
  * side panel, same path as user uploads. Sources: persisted ``generated``
  * attachments on the message (durable) merged with artifacts from streamed
  * tool_result events (live, while the turn is still running), deduped by URL.
+ *
+ * An image the reply already embeds with ``![](...)`` is drawn there, so its
+ * card is left out; showing both reads as the figure appearing twice.
  */
 export function GeneratedFileCards({
   attachments,
   events,
+  content,
   onOpen,
 }: {
   attachments: MessageAttachment[];
   events?: StreamEvent[];
+  /** The reply text, used to tell which images are already shown inline. */
+  content?: string;
   onOpen?: (attachment: MessageAttachment) => void;
 }) {
-  const { t } = useTranslation();
-  const files = useMemo(
-    () => mergeGeneratedFiles(attachments, events),
-    [attachments, events],
-  );
+  const files = useMemo(() => {
+    const merged = mergeGeneratedFiles(attachments, events);
+    if (!content) return merged;
+    const unlinked = new Set(unlinkedGeneratedFiles(content, merged, { imagesOnly: true }));
+    return merged.filter(
+      (file) => !file.mime_type?.startsWith("image/") || unlinked.has(file),
+    );
+  }, [attachments, events, content]);
   if (!files.length) return null;
-  return (
-    <div className="mt-3 flex flex-col gap-2">
-      {files.map((a, i) => {
-        const filename = a.filename || t("File");
-        const key = a.workspace_item_id || a.id || a.url || `gen-${i}`;
-        const mime = a.mime_type || "";
-        const mediaSrc = imageSrcForAttachment(a);
-        const caption = a.caption?.trim() || "";
-
-        // Generated media renders inline; other MIME types use a file card.
-        if (mime.startsWith("image/") && mediaSrc) {
-          return (
-            <button
-              key={key}
-              type="button"
-              onClick={onOpen ? () => onOpen(a) : undefined}
-              className="group block w-full max-w-[min(520px,90%)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] text-left shadow-sm transition hover:border-[var(--border)]"
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={mediaSrc}
-                alt={filename}
-                loading="lazy"
-                className="block max-h-[360px] w-full bg-[var(--background)] object-contain"
-              />
-              <span className="flex items-center justify-between gap-2 px-3 py-2">
-                <span className="min-w-0">
-                  <span className="block truncate text-[12.5px] font-medium text-[var(--foreground)]">
-                    {a.title || humanizeFilename(filename)}
-                  </span>
-                  {caption ? (
-                    <span className="block truncate text-[11px] text-[var(--muted-foreground)]">
-                      {caption}
-                    </span>
-                  ) : null}
-                </span>
-                <span className="shrink-0 text-[11px] text-[var(--muted-foreground)] transition group-hover:text-[var(--foreground)]">
-                  {t("Open")}
-                </span>
-              </span>
-            </button>
-          );
-        }
-
-        if (mime.startsWith("video/") && mediaSrc) {
-          return (
-            <div
-              key={key}
-              className="w-full max-w-[min(520px,90%)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-sm"
-            >
-              <video
-                src={mediaSrc}
-                controls
-                preload="metadata"
-                className="block max-h-[360px] w-full bg-black"
-              />
-              <button
-                type="button"
-                onClick={onOpen ? () => onOpen(a) : undefined}
-                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition hover:bg-[var(--muted)]/30"
-              >
-                <span className="min-w-0">
-                  <span className="block truncate text-[12.5px] font-medium text-[var(--foreground)]">
-                    {a.title || humanizeFilename(filename)}
-                  </span>
-                  {caption ? (
-                    <span className="block truncate text-[11px] text-[var(--muted-foreground)]">
-                      {caption}
-                    </span>
-                  ) : null}
-                </span>
-                <span className="shrink-0 text-[11px] text-[var(--muted-foreground)]">
-                  {t("Open")}
-                </span>
-              </button>
-            </div>
-          );
-        }
-
-        const spec = docIconFor(filename);
-        const Icon = spec.Icon;
-        const size = formatFileSize(a.size_bytes);
-        return (
-          <button
-            key={key}
-            type="button"
-            onClick={onOpen ? () => onOpen(a) : undefined}
-            className="group flex w-full max-w-[min(520px,90%)] items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 text-left shadow-sm transition hover:border-[var(--border)] hover:bg-[var(--muted)]/30"
-          >
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--background)]">
-              <Icon className={`h-[18px] w-[18px] ${spec.tint}`} />
-            </span>
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-[13px] font-medium text-[var(--foreground)]">
-                {a.title || humanizeFilename(filename)}
-              </span>
-              <span className="block text-[11px] text-[var(--muted-foreground)]">
-                {caption || spec.label}
-                {size ? ` · ${size}` : ""}
-              </span>
-            </span>
-            <span className="shrink-0 rounded-lg border border-[var(--border)] bg-[var(--background)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--foreground)] transition group-hover:bg-[var(--muted)]/40">
-              {t("Open")}
-            </span>
-          </button>
-        );
-      })}
-    </div>
-  );
+  return <GeneratedFileCardList files={files} onOpen={onOpen} />;
 }
 
 export const AssistantMessage = memo(function AssistantMessage({
@@ -778,6 +673,14 @@ export const AssistantMessage = memo(function AssistantMessage({
   const readingMaterialId = researchRequestSnapshot?.readingMaterialId;
   const readingMaterialRevision =
     researchRequestSnapshot?.readingMaterialRevision;
+  // The language this reply was generated in, as recorded on the turn's
+  // request snapshot when it was sent. Prose is tagged with it rather than
+  // the session's current language so changing the reply language never
+  // re-tags past replies (a Chinese answer keeps zh fonts after the session
+  // moves on to Japanese). Replies without a recorded language — legacy
+  // rows from before snapshots carried it — fall back to the session
+  // language, which is the best guess available for them.
+  const turnLanguage = researchRequestSnapshot?.language || language;
   const resultEvent = useMemo(
     () => msg.events?.find((event) => event.type === "result") ?? null,
     [msg.events],
@@ -922,6 +825,11 @@ export const AssistantMessage = memo(function AssistantMessage({
     [msg.events],
   );
 
+  const creationDraft = useMemo(
+    () => extractCreationDraft(msg.events),
+    [msg.events],
+  );
+
 
   // Set by the mastery navigation tools when the learner asked to be taken
   // back to something they are studying. The offer carries a
@@ -955,6 +863,16 @@ export const AssistantMessage = memo(function AssistantMessage({
         : [],
     [useInlineSegments, msg.events, msg.content, isStreaming],
   );
+  // Pages already drawn at the tool call that presented them; the fallback
+  // below only stacks the ones this layout had no place for.
+  const placedSourcePages = useMemo(() => {
+    const urls = new Set<string>();
+    if (!useInlineSegments) return urls;
+    for (const seg of messageSegments) {
+      if (seg.kind === "source_view") seg.pages.forEach(page => urls.add(page.preview_url));
+    }
+    return urls;
+  }, [useInlineSegments, messageSegments]);
   // Either card kind: a clarifying ask_user, or a posed mastery question.
   const hasInlineCards =
     useInlineSegments &&
@@ -1039,14 +957,14 @@ export const AssistantMessage = memo(function AssistantMessage({
         segments={segments}
         events={events}
         settled={processSettled}
-        language={language}
+        language={turnLanguage}
         isStreaming={isStreaming}
         readingMaterialId={readingMaterialId}
         readingMaterialRevision={readingMaterialRevision}
       />
     ),
     [
-      language,
+      turnLanguage,
       isStreaming,
       readingMaterialId,
       readingMaterialRevision,
@@ -1144,7 +1062,8 @@ export const AssistantMessage = memo(function AssistantMessage({
           {showResearchBody ? (
             <AssistantResponse
               content={msg.content}
-              language={language}
+              language={turnLanguage}
+              messageId={msg.id}
               isStreaming={isStreaming}
               readingMaterialId={readingMaterialId}
               readingMaterialRevision={readingMaterialRevision}
@@ -1162,7 +1081,8 @@ export const AssistantMessage = memo(function AssistantMessage({
           {msg.content ? (
             <AssistantResponse
               content={msg.content}
-              language={language}
+              language={turnLanguage}
+              messageId={msg.id}
               isStreaming={isStreaming}
               readingMaterialId={readingMaterialId}
               readingMaterialRevision={readingMaterialRevision}
@@ -1184,7 +1104,8 @@ export const AssistantMessage = memo(function AssistantMessage({
           {msg.content ? (
             <AssistantResponse
               content={msg.content}
-              language={language}
+              language={turnLanguage}
+              messageId={msg.id}
               isStreaming={isStreaming}
               readingMaterialId={readingMaterialId}
               readingMaterialRevision={readingMaterialRevision}
@@ -1217,6 +1138,8 @@ export const AssistantMessage = memo(function AssistantMessage({
               <div key={block.key}>
                 {renderMasteryCard(block.segment.question)}
               </div>
+            ) : block.segment.kind === "source_view" ? (
+              <MasterySourcePages key={block.key} pages={block.segment.pages} />
             ) : block.segment.kind === "ask_user" ? (
               <AskUserOptions
                 key={block.key}
@@ -1230,7 +1153,8 @@ export const AssistantMessage = memo(function AssistantMessage({
             <AssistantResponse
               key={block.key}
               content={block.segment.text}
-              language={language}
+              language={turnLanguage}
+              messageId={msg.id}
               isStreaming={isStreaming}
               readingMaterialId={readingMaterialId}
               readingMaterialRevision={readingMaterialRevision}
@@ -1241,7 +1165,8 @@ export const AssistantMessage = memo(function AssistantMessage({
       ) : (
         <AssistantResponse
           content={body}
-          language={language}
+          language={turnLanguage}
+          messageId={msg.id}
           isStreaming={isStreaming}
           readingMaterialId={readingMaterialId}
           readingMaterialRevision={readingMaterialRevision}
@@ -1252,7 +1177,7 @@ export const AssistantMessage = memo(function AssistantMessage({
         Array.isArray(event.metadata.sources) && event.metadata.sources.some(source =>
           source && typeof source === "object" &&
           (source.presentation === "teaching" || source.presentation === "reveal"))) &&
-        <MasterySourcePresentation events={events} />}
+        <MasterySourcePresentation events={events} placed={placedSourcePages} />}
       {/* Non-default branches (quiz, math animator, visualize) keep the
           card below the body. The default branch inlines it via
           ``messageSegments``; the research branch renders its own card
@@ -1271,6 +1196,7 @@ export const AssistantMessage = memo(function AssistantMessage({
           replacing it, and applies to every branch. */}
       {setupCredential ? <SetupCredentialCard data={setupCredential} /> : null}
       {partnerDraft ? <PartnerDraftCard data={partnerDraft} /> : null}
+      {creationDraft ? <CreationDraftCard data={creationDraft} /> : null}
       {masteryHandoffs.length > 0 && <MasteryHandoffCards handoffs={masteryHandoffs} />}
     </>
   );
@@ -1383,193 +1309,6 @@ export function CopyActionButton({
   );
 }
 
-// Speaker button: synthesizes this one reply and plays it. Auto-play of later
-// replies is a Settings preference (`autoPlayFresh`), not a first-click prompt.
-let activePlayback: { owner: object; stop: () => void } | null = null;
-// 50 ms of playable unsigned 8-bit PCM silence; an empty WAV cannot unlock playback.
-const SILENT_UNLOCK_WAV =
-  "data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA";
-
-async function ttsErrorMessage(resp: Response): Promise<string> {
-  try {
-    const body = (await resp.json()) as { detail?: unknown };
-    if (typeof body.detail === "string" && body.detail.trim()) return body.detail;
-    if (Array.isArray(body.detail)) {
-      const first = body.detail[0] as { msg?: string } | undefined;
-      if (typeof first?.msg === "string" && first.msg.trim()) return first.msg;
-    }
-  } catch {
-    /* non-JSON error body */
-  }
-  return "";
-}
-
-export function PlayAudioButton({
-  content,
-  conversationKey,
-  autoPlayFresh,
-}: {
-  content: string;
-  conversationKey?: string;
-  autoPlayFresh: boolean;
-}) {
-  const { t } = useTranslation();
-  const { autoplayEnabled } = useVoiceAutoplay(conversationKey);
-  const [state, setState] = useState<"idle" | "loading" | "playing">("idle");
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const urlRef = useRef<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const genRef = useRef(0);
-  const autoPlayedRef = useRef(false);
-  const playbackOwnerRef = useRef<object>({});
-
-  const cleanup = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
-    if (urlRef.current) {
-      URL.revokeObjectURL(urlRef.current);
-      urlRef.current = null;
-    }
-  }, []);
-
-  const stop = useCallback(() => {
-    genRef.current += 1;
-    cleanup();
-    setState("idle");
-    if (activePlayback?.owner === playbackOwnerRef.current) activePlayback = null;
-  }, [cleanup]);
-
-  const play = useCallback(async () => {
-    activePlayback?.stop();
-    const gen = ++genRef.current;
-    abortRef.current?.abort();
-    const ac = new AbortController();
-    abortRef.current = ac;
-    activePlayback = { owner: playbackOwnerRef.current, stop };
-    setState("loading");
-
-    // WebKit evaluates media playback eligibility when play() is called. Keep
-    // this element unlocked in the click task, then replace its source after
-    // synthesis completes rather than constructing a new audio element then.
-    const audio = new Audio(SILENT_UNLOCK_WAV);
-    audioRef.current = audio;
-    void Promise.resolve(audio.play()).catch(() => {
-      /* Unlocking playback can fail on clients that already permit it. */
-    });
-
-    try {
-      const resp = await apiFetch(apiUrl("/api/voice/tts"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: content }),
-        signal: ac.signal,
-      });
-      if (gen !== genRef.current) return;
-      if (!resp.ok) {
-        const detail = await ttsErrorMessage(resp);
-        if (gen !== genRef.current) return;
-        notify(
-          t(detail || (resp.status === 504 ? SPEECH_TIMEOUT_MESSAGE : SPEECH_PLAYBACK_FAILURE_MESSAGE)),
-          { tone: "error" },
-        );
-        stop();
-        return;
-      }
-      const blob = await resp.blob();
-      if (gen !== genRef.current) return;
-      if (urlRef.current) {
-        URL.revokeObjectURL(urlRef.current);
-        urlRef.current = null;
-      }
-      const url = URL.createObjectURL(blob);
-      urlRef.current = url;
-      audio.src = url;
-      audio.load();
-      audio.onended = () => {
-        if (gen !== genRef.current) return;
-        setState("idle");
-        cleanup();
-        if (activePlayback?.owner === playbackOwnerRef.current) activePlayback = null;
-      };
-      audio.onerror = () => {
-        if (gen !== genRef.current) return;
-        notify(t(SPEECH_PLAYBACK_FAILURE_MESSAGE), {
-          tone: "error",
-        });
-        stop();
-      };
-      await audio.play();
-      if (gen !== genRef.current) {
-        audio.pause();
-        return;
-      }
-      setState("playing");
-    } catch (err) {
-      if (gen !== genRef.current) return;
-      if (err instanceof Error && err.name === "AbortError") return;
-      notify(t(SPEECH_PLAYBACK_FAILURE_MESSAGE), {
-        tone: "error",
-      });
-      stop();
-    }
-  }, [cleanup, content, stop, t]);
-
-  const handleClick = useCallback(() => {
-    if (state === "playing" || state === "loading") {
-      stop();
-      return;
-    }
-    void play();
-  }, [play, state, stop]);
-
-  // Auto-play a freshly-generated reply when Settings auto-play is on.
-  useEffect(() => {
-    if (!autoPlayFresh || !autoplayEnabled) return;
-    if (autoPlayedRef.current) return;
-    if (!content.trim()) return;
-    autoPlayedRef.current = true;
-    const id = window.setTimeout(() => void play(), 0);
-    return () => window.clearTimeout(id);
-  }, [autoPlayFresh, autoplayEnabled, content, play]);
-
-  useEffect(() => () => {
-    genRef.current += 1;
-    cleanup();
-    if (activePlayback?.owner === playbackOwnerRef.current) activePlayback = null;
-  }, [cleanup]);
-
-  return (
-    <div className="relative inline-flex">
-      <Tooltip
-        label={state === "playing" ? t("Stop") : t("Play aloud")}
-        side="top"
-      >
-        <button
-          type="button"
-          onClick={handleClick}
-          aria-label={state === "playing" ? t("Stop") : t("Play aloud")}
-          className={`inline-flex items-center justify-center rounded-md p-1 transition-colors ${
-            state === "playing"
-              ? "text-[var(--primary)]"
-              : "text-[var(--muted-foreground)] hover:bg-[var(--muted)]/50 hover:text-[var(--foreground)]"
-          }`}
-        >
-          {state === "loading" ? (
-            <Loader2 size={15} strokeWidth={1.8} className="animate-spin" />
-          ) : state === "playing" ? (
-            <Square size={13} strokeWidth={1.8} className="fill-current" />
-          ) : (
-            <Volume2 size={15} strokeWidth={1.5} />
-          )}
-        </button>
-      </Tooltip>
-    </div>
-  );
-}
 
 function BranchNavigator({
   info,
@@ -1764,6 +1503,10 @@ export const UserMessage = memo(function UserMessage({
   // the bubble (the sent-message mirror of the composer's tree).
   const snap = msg.requestSnapshot;
   const handedTo = parseAnswerBy(snap?.config?.answer_by);
+  const answerChips = (msg.attachments ?? []).flatMap((attachment) => {
+    const payload = readAnswerAttachment(attachment);
+    return payload ? [payload] : [];
+  });
   const refTreeItems: ContextTreeItem[] = [
     ...(consultation ? [{
       key: `${consultation.kind}-${consultation.id}`,
@@ -1772,7 +1515,7 @@ export const UserMessage = memo(function UserMessage({
       label: consultation.name,
       onClick: onOpenConsultation,
     }] : []),
-    ...(msg.attachments ?? []).filter((a) => !isQuoteAttachment(a)).map((a, ai): ContextTreeItem => {
+    ...(msg.attachments ?? []).filter((a) => !isQuoteAttachment(a) && !isAnswerAttachment(a)).map((a, ai): ContextTreeItem => {
       const filename = a.filename || t("Attachment");
       const spec = docIconFor(filename);
       const src = a.type === "image" ? imageSrcForAttachment(a) : null;
@@ -1782,6 +1525,7 @@ export const UserMessage = memo(function UserMessage({
         kind: spec.label,
         label: filename,
         thumbnailUrl: src ?? undefined,
+        attachment: a,
         onClick: onPreviewAttachment ? () => onPreviewAttachment(a) : undefined,
       };
     }),
@@ -1970,7 +1714,41 @@ export const UserMessage = memo(function UserMessage({
                 {quoteText(a)}
               </div>
             ))}
-            <div className="whitespace-pre-wrap">{msg.content}</div>
+            {answerChips.length > 0 ? (
+              <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
+                {answerChips.map((payload) => (
+                  <button
+                    key={`answer-${payload.question_id}`}
+                    id={answerAnchorId(msg.id, payload.question_id)}
+                    type="button"
+                    onClick={() =>
+                      scrollToAnchor(
+                        questionAnchorId(
+                          payload.source_message_id,
+                          payload.question_id,
+                        ),
+                      )
+                    }
+                    className="inline-flex max-w-full items-start gap-1 rounded-lg border border-[var(--border)]/60 bg-[var(--card)]/70 px-2 py-1 text-left text-[11.5px] text-[var(--foreground)] shadow-sm transition-colors hover:border-[var(--foreground)]/25"
+                  >
+                    <Link2
+                      size={12}
+                      strokeWidth={1.8}
+                      className="mt-0.5 shrink-0 text-[var(--muted-foreground)]"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block max-w-[280px] truncate text-[10.5px] leading-tight text-[var(--muted-foreground)]">
+                        {payload.question || payload.question_id}
+                      </span>
+                      <span className="block max-w-[280px] truncate">
+                        {answerSnippet(payload.answer)}
+                      </span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            <div dir="auto" className="whitespace-pre-wrap"><LearningText size={14}>{msg.content}</LearningText></div>
           </div>
         )}
         {/* Recovery records are local to this browser. Keep their actions
@@ -1982,7 +1760,8 @@ export const UserMessage = memo(function UserMessage({
           >
             <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
             {t("Not sent")}
-            {onRetryFailedSubmission && !msg.failedSubmissionNeedsReview && typeof msg.id === "number" && (
+            {onRetryFailedSubmission && !msg.failedSubmissionNeedsReview &&
+              typeof msg.id === "number" && (
               <button type="button" disabled={editDisabled || retrying} onClick={async () => {
                 if (retrying || typeof msg.id !== "number") return;
                 setRetrying(true);
@@ -2100,6 +1879,10 @@ export const ChatMessageList = memo(function ChatMessageList({
   onReleaseMessageTrace,
   assistantActions,
   compactActions = false,
+  threadsByMessageId,
+  onOpenThread,
+  onDeleteThread,
+  onDetachThread,
 }: {
   messages: ChatMessageItem[];
   isStreaming: boolean;
@@ -2176,8 +1959,22 @@ export const ChatMessageList = memo(function ChatMessageList({
   /** A narrow side surface keeps only copy, regenerate and its own actions:
    *  read-aloud, delete and the usage line belong to the full chat. */
   compactActions?: boolean;
+  /** Little Tutor threads opened from a message, keyed by that message id
+   *  (``String(message.id)`` so SQLite and PocketBase ids group alike).
+   *  Omitted where the surface has no message-level thread entry point. */
+  threadsByMessageId?: ReadonlyMap<string, SessionSummary[]>;
+  onOpenThread?: (thread: SessionSummary) => void;
+  onDeleteThread?: (thread: SessionSummary) => Promise<void>;
+  /** Detach a thread from this message without deleting its conversation. */
+  onDetachThread?: (thread: SessionSummary) => Promise<void>;
 }) {
   const { t } = useTranslation();
+  // One lookup for both bubbles; the map is memoized by the chat page, so a
+  // message without threads costs a miss and no render branch.
+  const threadsForMessage = (messageId?: number) =>
+    messageId != null && threadsByMessageId
+      ? threadsByMessageId.get(String(messageId))
+      : undefined;
   // Visible path: when no branching has happened the result is identical
   // to the input. After an edit, sibling branches are filtered out so the
   // UI shows exactly one continuous thread, with arrow nav exposed on the
@@ -2377,6 +2174,10 @@ export const ChatMessageList = memo(function ChatMessageList({
     }
   }
 
+  const { rate: voiceRate, setRate: setVoiceRate } = useVoicePlaybackRate(
+    sessionId ? JSON.stringify([activeWorkspaceId(), sessionId]) : undefined,
+  );
+
   return (
     <>
       {messageRows.map(({ msg, originalIndex, pairedUserMessage }, rowIndex) => {
@@ -2439,6 +2240,18 @@ export const ChatMessageList = memo(function ChatMessageList({
                   ) : null}
                 </div>
               ) : null}
+              {(() => {
+                const threads = threadsForMessage(msg.id);
+                return threads?.length && onOpenThread && onDeleteThread ? (
+                  <MessageThreadMarker
+                    threads={threads}
+                    align="right"
+                    onOpen={onOpenThread}
+                    onDelete={onDeleteThread}
+                    onDetach={onDetachThread}
+                  />
+                ) : null;
+              })()}
             </div>
           );
         }
@@ -2529,6 +2342,7 @@ export const ChatMessageList = memo(function ChatMessageList({
             <GeneratedFileCards
               attachments={msg.attachments ?? []}
               events={msg.events}
+              content={msg.content}
               onOpen={onPreviewAttachment}
             />
             {(() => {
@@ -2583,13 +2397,28 @@ export const ChatMessageList = memo(function ChatMessageList({
                       />
                     )}
                     {showActions && !compactActions && (
-                      <PlayAudioButton
-                        content={msg.content}
-                        conversationKey={sessionId ?? undefined}
-                        autoPlayFresh={
-                          isLastAssistant && freshlyCompletedIndex === i
-                        }
-                      />
+                      <>
+                        <PlayAudioButton
+                          playbackRate={voiceRate}
+                          content={msg.content}
+                          conversationKey={sessionId ?? undefined}
+                          autoPlayFresh={
+                            isLastAssistant && freshlyCompletedIndex === i
+                          }
+                        />
+                        {i === lastRenderedAssistantIndex && (
+                          <select
+                            aria-label={t("Playback speed")}
+                            className="rounded bg-transparent px-1 text-xs text-[var(--muted-foreground)]"
+                            value={voiceRate}
+                            onChange={(event) => setVoiceRate(Number(event.target.value))}
+                          >
+                            {VOICE_PLAYBACK_RATES.map((rate) => (
+                              <option key={rate} value={rate}>{rate}×</option>
+                            ))}
+                          </select>
+                        )}
+                      </>
                     )}
                     {/* One way to try a turn again. Where the surface can
                         take the turn back into its composer, Retry does that
@@ -2632,6 +2461,18 @@ export const ChatMessageList = memo(function ChatMessageList({
                 )}
               </div>
             )}
+            {(() => {
+              const threads = threadsForMessage(msg.id);
+              return threads?.length && onOpenThread && onDeleteThread ? (
+                <MessageThreadMarker
+                  threads={threads}
+                  align="left"
+                  onOpen={onOpenThread}
+                  onDelete={onDeleteThread}
+                  onDetach={onDetachThread}
+                />
+              ) : null;
+            })()}
           </div>
         );
       })}

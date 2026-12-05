@@ -1,5 +1,7 @@
 "use client";
 
+import { recoveryPrincipal, RECOVERY_PRINCIPAL_CHANGED } from "@/lib/recovery-principal";
+
 import TaskPanelSection from "@/components/tasks/TaskPanelSection";
 
 import { browserStorage } from "@/shared/storage";
@@ -24,6 +26,7 @@ import { browserStorage } from "@/shared/storage";
 
 import {
   forwardRef,
+  useSyncExternalStore,
   memo,
   useCallback,
   useEffect,
@@ -77,7 +80,9 @@ import {
   useOptionalQuizFollowupController,
 } from "@/context/QuizFollowupContext";
 import type { GeogebraTabPayload } from "@/context/GeogebraTabContext";
-import { apiUrl } from "@/lib/api";
+import { apiFetch, apiUrl } from "@/lib/api";
+import { isChatFileLink, isChatVideoLessonLink } from "@/lib/chat-file-link";
+import { filenameFromDisposition } from "@/lib/content-disposition";
 import type { MessageAttachment } from "@/features/chat/ChatStateAdapter";
 import type { StreamEvent } from "@/features/chat/model/protocol";
 import Tooltip from "@/shared/ui/Tooltip";
@@ -104,6 +109,9 @@ const ImagePreview = dynamic(
 );
 const VideoPreview = dynamic(
   () => import("@/components/chat/preview/previewers/VideoPreview"),
+);
+const VideoLessonFrame = dynamic(
+  () => import("@/components/video-lesson/VideoLessonViewer").then((mod) => mod.VideoLessonFrame),
 );
 const SvgPreview = dynamic(
   () => import("@/components/chat/preview/previewers/SvgPreview"),
@@ -220,6 +228,18 @@ export interface SessionViewerPanelHandle {
    * second passage continues the same thread.
    */
   openSideChatTab(options?: SideChatOpenOptions): void;
+  /** Focuses an earlier side chat, its history read from the server. */
+  openSideChatThread(thread: SessionSummary): void;
+  /** Closes the tab showing ``sessionId``, if it is open. */
+  closeSideChatThread(sessionId: string): void;
+  /**
+   * Forgets ``sourceMessageId`` on the open tab showing ``sessionId`` after
+   * that anchor was cleared on the server, so its next send does not file the
+   * thread back under the message. The tab is found by the thread id it
+   * recorded or the session its live thread bound on the first send. A tab
+   * that has since moved to another passage keeps the newer anchor.
+   */
+  clearSideChatSource(sessionId: string, sourceMessageId: number | string | null): void;
   /** Opens (or focuses) an interactive GeoGebra applet tab. */
   openGeogebraTab(payload: GeogebraTabPayload): void;
   /** Opens (first time) or live-updates a connected subagent's run tab. */
@@ -232,6 +252,10 @@ export interface SessionViewerPanelHandle {
 export interface SideChatOpenOptions {
   responder?: SideChatResponder;
   quote?: string;
+  /** The message the quote came from. Omitted for a bare side chat, which
+   *  keeps the anchor the thread already has; null when the passage has no
+   *  persisted message yet (an optimistic row), which leaves it unattached. */
+  sourceMessageId?: number | string | null;
 }
 
 /** What a side chat opened from the viewer is about. */
@@ -255,6 +279,9 @@ export interface SessionViewerPanelProps {
   conversation?: ViewerConversation | null;
   /** Store scope for reading this conversation's side chats. */
   workspaceId?: string | null;
+  /** The conversation's side chats when the page already read them. The
+   *  launcher then shares that one list instead of fetching its own. */
+  threads?: SessionSummary[];
   onClose: () => void;
   onAutoOpen: () => void;
   /** Aggregated session activity, shown on the Activity home view. */
@@ -272,7 +299,7 @@ export interface SessionViewerPanelProps {
 const NO_AGENTS: { name: string; kind?: string }[] = [];
 
 function fileTabIdFor(a: MessageAttachment, fallback: number): string {
-  return `file:${a.id ?? a.filename ?? `idx-${fallback}`}`;
+  return `file:${a.id ?? a.workspace_item_id ?? a.url ?? a.filename ?? `idx-${fallback}`}`;
 }
 
 function webTabIdFor(url: string): string {
@@ -291,6 +318,124 @@ function quizFollowupTabIdFor(questionKey: string): string {
 
 function sideChatTabIdFor(questionKey: string): string {
   return `side-chat:${questionKey}`;
+}
+
+/** Side-chat tabs survive a reload; other kinds hold live/object state. */
+const VIEWER_TABS_STORAGE_PREFIX = "dt:chat:viewer-tabs:";
+
+function viewerTabsStorageKey(tabsKey: string): string {
+  return `${VIEWER_TABS_STORAGE_PREFIX}${encodeURIComponent(recoveryPrincipal() ?? "unresolved")}:${encodeURIComponent(tabsKey)}`;
+}
+
+interface PersistedSideChatTab {
+  id: string;
+  label: string;
+  questionKey: string;
+  followupSessionId: string;
+  language: string;
+  sideChat: {
+    parentSessionId: string | null;
+    leafMessageId: number | null;
+    sourceMessageId: number | string | null;
+    parentTitle?: string;
+    responder: SideChatResponder;
+  };
+}
+
+interface PersistedViewerTabs {
+  version: 1;
+  tabs: PersistedSideChatTab[];
+  activeTabId: string | null;
+}
+
+function sideChatTabFromPersisted(tab: PersistedSideChatTab): ViewerTab {
+  return {
+    kind: "side-chat",
+    id: tab.id,
+    label: tab.label,
+    context: {
+      questionKey: tab.questionKey,
+      question: {
+        question_id: tab.questionKey,
+        question: "",
+        question_type: "concept",
+        correct_answer: "",
+        explanation: "",
+      },
+      userAnswer: "",
+      isCorrect: null,
+      answerImages: [],
+      aiJudgment: "",
+      parentQuizSessionId: null,
+      notebookEntryId: null,
+      followupSessionId: tab.followupSessionId,
+      language: tab.language,
+      tabLabel: tab.label,
+      sideChat: tab.sideChat,
+    },
+  };
+}
+
+function parsePersistedViewerTabs(
+  raw: string,
+  parentSessionId: string | null,
+): { tabs: ViewerTab[]; activeTabId: string | null } | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== "object") return null;
+  const parsed = value as Partial<PersistedViewerTabs>;
+  if (parsed.version !== 1 || !Array.isArray(parsed.tabs)) return null;
+
+  const seen = new Set<string>();
+  const tabs: ViewerTab[] = [];
+  for (const item of parsed.tabs.slice(0, 24)) {
+    if (!item || typeof item !== "object") continue;
+    const tab = item as Partial<PersistedSideChatTab>;
+    const side = tab.sideChat;
+    if (
+      typeof tab.id !== "string" || !tab.id ||
+      typeof tab.followupSessionId === "string" && !tab.followupSessionId ||
+      typeof tab.label === "string" && tab.label.length > 300 ||
+      typeof tab.label !== "string" ||
+      typeof tab.questionKey !== "string" ||
+      typeof tab.followupSessionId !== "string" ||
+      typeof tab.language !== "string" ||
+      !side ||
+      typeof side !== "object" ||
+      seen.has(tab.followupSessionId)
+    ) {
+      continue;
+    }
+    // A side chat belongs to the conversation that opened it. Do not leak it
+    // into another session when the storage key was copied or the route moved.
+    if ((side.parentSessionId ?? null) !== (parentSessionId ?? null)) continue;
+    if (side.leafMessageId != null && (!Number.isSafeInteger(side.leafMessageId) || side.leafMessageId < 0)) continue;
+    if (side.parentTitle != null && typeof side.parentTitle !== "string") continue;
+    const responder = side.responder;
+    if (
+      !responder ||
+      typeof responder !== "object" ||
+      !["dito", "partner", "partner_group", "subagent"].includes(responder.kind)
+    ) {
+      continue;
+    }
+    if (responder.kind !== "dito" && (typeof responder.id !== "string" || !responder.id || typeof responder.name !== "string")) continue;
+    seen.add(tab.followupSessionId);
+    tabs.push(sideChatTabFromPersisted(tab as PersistedSideChatTab));
+  }
+  if (tabs.length === 0) return null;
+  return {
+    tabs,
+    activeTabId:
+      typeof parsed.activeTabId === "string" &&
+      tabs.some((tab) => tab.id === parsed.activeTabId)
+        ? parsed.activeTabId
+        : null,
+  };
 }
 
 const RESPONDER_ICONS: Record<SideChatResponder["kind"], LucideIcon> = {
@@ -373,6 +518,7 @@ function SessionViewerPanelInner(
     reboundFromKey = null,
     conversation = null,
     workspaceId = null,
+    threads: providedThreads,
     onClose,
     onAutoOpen,
     activity,
@@ -389,6 +535,7 @@ function SessionViewerPanelInner(
   const [tabs, setTabs] = useState<ViewerTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [closedTabs, setClosedTabs] = useState<ViewerTab[]>([]);
+  const [hydratedTabsKey, setHydratedTabsKey] = useState<string | null>(null);
 
   // Drag-to-resize width. The width is NOT React state — the panel reads it
   // from the ``--viewer-width`` CSS var (so does the chat shell's squeeze),
@@ -479,6 +626,31 @@ function SessionViewerPanelInner(
     }
   }
 
+  // Restore the side-chat tabs that were open before a reload. Kept out of
+  // the initial state so the server render and the first client render agree;
+  // an in-memory stash from this page takes precedence over storage.
+  useEffect(() => {
+    if (!recoveryPrincipal() || hydratedTabsKey === tabsKey) return;
+    // Restoring from localStorage is a post-mount hydration step; React's
+    // "no setState in an effect" rule does not apply to external storage.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setHydratedTabsKey(tabsKey);
+    if (tabs.length > 0 || activeTabId !== null) return;
+    const raw = browserStorage.readRaw("local", viewerTabsStorageKey(tabsKey));
+    if (!raw) return;
+    const restored = parsePersistedViewerTabs(raw, sessionId ?? null);
+    if (!restored) return;
+    setTabs(restored.tabs);
+    setActiveTabId(restored.activeTabId);
+  }, [activeTabId, hydratedTabsKey, sessionId, tabs.length, tabsKey]);
+
+  // A draft becomes a session: its tabs now live under the new key.
+  useEffect(() => {
+    if (recoveryPrincipal() && reboundFromKey && reboundFromKey !== tabsKey) {
+      browserStorage.removeRaw("local", viewerTabsStorageKey(reboundFromKey));
+    }
+  }, [reboundFromKey, tabsKey]);
+
   const openFileTab = useCallback(
     (a: MessageAttachment) => {
       setTabs((prev) => {
@@ -488,7 +660,7 @@ function SessionViewerPanelInner(
           setActiveTabId(id);
           return prev;
         }
-        const label = a.filename || "Attachment";
+        const label = a.title || a.filename || "Attachment";
         const next: ViewerTab = {
           kind: "file",
           id,
@@ -625,6 +797,7 @@ function SessionViewerPanelInner(
       language: string,
       followupSessionId: string | null = null,
       seedQuote?: { id: number; text: string },
+      sourceMessageId: number | string | null = null,
     ) => {
       const id = sideChatTabIdFor(questionKey);
       const label = responderLabel(responder);
@@ -649,6 +822,7 @@ function SessionViewerPanelInner(
         sideChat: {
           parentSessionId: sessionId ?? null,
           leafMessageId: conversation?.leafMessageId ?? null,
+          sourceMessageId,
           parentTitle: conversation?.title,
           responder,
         },
@@ -656,7 +830,13 @@ function SessionViewerPanelInner(
       };
       setTabs((prev) => {
         const tab: ViewerTab = { kind: "side-chat", id, label, context };
-        const existingIdx = prev.findIndex((open) => open.id === id);
+        const existingIdx = prev.findIndex(
+          (open) =>
+            open.id === id ||
+            (followupSessionId !== null &&
+              open.kind === "side-chat" &&
+              open.context.followupSessionId === followupSessionId),
+        );
         if (existingIdx < 0) return [...prev, tab];
         const next = [...prev];
         next[existingIdx] = tab;
@@ -670,7 +850,7 @@ function SessionViewerPanelInner(
 
   const seedCounter = useRef(0);
   const openSideChatTab = useCallback(
-    ({ responder = DITO, quote }: SideChatOpenOptions = {}) => {
+    ({ responder = DITO, quote, sourceMessageId }: SideChatOpenOptions = {}) => {
       const text = quote ? normalizeSelectedText(quote) : "";
       const seedQuote = text ? { id: ++seedCounter.current, text } : undefined;
       const sideChats = tabs.filter(
@@ -689,11 +869,30 @@ function SessionViewerPanelInner(
               (followups?.getThread(tab.context.questionKey).messages.length ?? 0) === 0,
           );
       if (target) {
-        if (seedQuote) {
+        const existingSource = target.context.sideChat?.sourceMessageId ?? null;
+        // A new selection is an explicit move: the thread follows the passage
+        // the learner just asked about, and a passage without a persisted
+        // message (an optimistic row) leaves it unattached rather than on the
+        // old message. Opening the side chat bare keeps whatever anchor it had.
+        const nextSource = seedQuote
+          ? (sourceMessageId ?? null)
+          : sourceMessageId === undefined
+            ? existingSource
+            : sourceMessageId;
+        if (seedQuote || nextSource !== existingSource) {
           setTabs((prev) =>
             prev.map((tab) =>
               tab.id === target.id && tab.kind === "side-chat"
-                ? { ...tab, context: { ...tab.context, seedQuote } }
+                ? {
+                    ...tab,
+                    context: {
+                      ...tab.context,
+                      ...(seedQuote ? { seedQuote } : {}),
+                      sideChat: tab.context.sideChat
+                        ? { ...tab.context.sideChat, sourceMessageId: nextSource }
+                        : tab.context.sideChat,
+                    },
+                  }
                 : tab,
             ),
           );
@@ -708,6 +907,7 @@ function SessionViewerPanelInner(
         conversation?.language ?? "en",
         null,
         seedQuote,
+        sourceMessageId ?? null,
       );
     },
     [activeTabId, conversation, followups, onAutoOpen, putSideChatTab, sessionId, tabs],
@@ -753,6 +953,9 @@ function SessionViewerPanelInner(
         named(responderFromPreferences(prefs)),
         conversation?.language ?? prefs.language ?? "en",
         thread.session_id,
+        undefined,
+        // "" is how a detached thread stores "no anchor"; the wire uses null.
+        prefs.tutor_source_message_id || null,
       );
     },
     [conversation, followups, named, putSideChatTab, sessionId],
@@ -835,37 +1038,13 @@ function SessionViewerPanelInner(
     onAutoOpen();
   }, [onAutoOpen]);
 
-  useImperativeHandle(
-    ref,
-    () => ({
-      openFileTab,
-      openWebTab,
-      openMarkdownNoteTab,
-      openQuizFollowupTab,
-      openSideChatTab,
-      openGeogebraTab,
-      openSubagentTab,
-      focusActivityHome,
-    }),
-    [
-      openFileTab,
-      openWebTab,
-      openMarkdownNoteTab,
-      openQuizFollowupTab,
-      openSideChatTab,
-      openGeogebraTab,
-      openSubagentTab,
-      focusActivityHome,
-    ],
-  );
-
   const closeTab = useCallback(
-    (id: string) => {
+    (id: string, options?: { remember?: boolean }) => {
       setTabs((prev) => {
         const idx = prev.findIndex((tab) => tab.id === id);
         if (idx === -1) return prev;
         const closed = prev[idx];
-        if (closed.kind !== "new") {
+        if (closed.kind !== "new" && options?.remember !== false) {
           setClosedTabs((recent) =>
             [closed, ...recent.filter((tab) => tab.id !== id)].slice(
               0,
@@ -889,6 +1068,121 @@ function SessionViewerPanelInner(
     [activeTabId],
   );
 
+  /** Remember the server thread id a fresh side chat received on its first
+   *  turn, so the tab can be restored after a reload. */
+  const bindSideChatThread = useCallback((tabId: string, threadSessionId: string) => {
+    setTabs((prev) => {
+      let changed = false;
+      const next = prev.map((tab) => {
+        if (
+          tab.id !== tabId ||
+          tab.kind !== "side-chat" ||
+          tab.context.followupSessionId
+        ) {
+          return tab;
+        }
+        changed = true;
+        return {
+          ...tab,
+          context: { ...tab.context, followupSessionId: threadSessionId },
+        };
+      });
+      return changed ? next : prev;
+    });
+  }, []);
+
+  /** Close the tab showing a thread that no longer exists (e.g. it was
+   *  deleted from its message-level entry point). It is not remembered as
+   *  recently closed: reopening it would only 404. */
+  const closeSideChatThread = useCallback(
+    (threadSessionId: string) => {
+      setClosedTabs((recent) =>
+        recent.filter(
+          (tab) =>
+            !(
+              tab.kind === "side-chat" &&
+              tab.context.followupSessionId === threadSessionId
+            ),
+        ),
+      );
+      const tab = tabs.find(
+        (open) =>
+          open.kind === "side-chat" &&
+          open.context.followupSessionId === threadSessionId,
+      );
+      if (tab) closeTab(tab.id, { remember: false });
+    },
+    [closeTab, tabs],
+  );
+
+  /**
+   * The thread's anchor was cleared on the server: an open tab must forget it
+   * too, or the next send would file the thread back under the message the
+   * learner just detached. A tab already pointing at another passage keeps it
+   * — the newest selection wins over the entry point that was detached.
+   */
+  const clearSideChatSource = useCallback(
+    (threadSessionId: string, sourceMessageId: number | string | null) => {
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.kind !== "side-chat" || !tab.context.sideChat) return tab;
+          // A brand-new side chat sends before it is ever reopened, so its tab
+          // has no followupSessionId yet; the session its first turn bound
+          // lives in the live thread state instead.
+          const liveSessionId =
+            followups?.getThread(tab.context.questionKey).sessionId ?? null;
+          if (
+            tab.context.followupSessionId !== threadSessionId &&
+            liveSessionId !== threadSessionId
+          ) {
+            return tab;
+          }
+          const side = tab.context.sideChat;
+          const current = String(side.sourceMessageId ?? "");
+          if (current !== String(sourceMessageId ?? "")) return tab;
+          return {
+            ...tab,
+            context: {
+              ...tab.context,
+              sideChat: { ...side, sourceMessageId: null },
+            },
+          };
+        }),
+      );
+    },
+    [followups],
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      openFileTab,
+      openWebTab,
+      openMarkdownNoteTab,
+      openQuizFollowupTab,
+      openSideChatTab,
+      openSideChatThread,
+      closeSideChatThread,
+      clearSideChatSource,
+      openGeogebraTab,
+      openSubagentTab,
+      focusActivityHome,
+    }),
+    [
+      openFileTab,
+      openWebTab,
+      openMarkdownNoteTab,
+      openQuizFollowupTab,
+      openSideChatTab,
+      openSideChatThread,
+      closeSideChatThread,
+      clearSideChatSource,
+      openGeogebraTab,
+      openSubagentTab,
+      focusActivityHome,
+    ],
+  );
+
   const reopenClosedTab = useCallback(
     (id: string) => {
       const closed = closedTabs.find((tab) => tab.id === id);
@@ -906,23 +1200,78 @@ function SessionViewerPanelInner(
 
   // This conversation's side chats, read when the launcher opens —
   // new threads appear between two openings, never while one is on screen.
+  // When the chat page already read them for the message-level entries, that
+  // list is the single source and no second request is made.
   const launcherOpen = tabs.some((tab) => tab.id === newTabId) && activeTabId === newTabId;
-  const [threads, setThreads] = useState<{ sessionId: string; rows: SessionSummary[] }>({
+  const [launcherThreadRows, setLauncherThreadRows] = useState<{
+    sessionId: string;
+    rows: SessionSummary[];
+  }>({
     sessionId: "",
     rows: [],
   });
   const [threadsRevision, setThreadsRevision] = useState(0);
   useEffect(() => subscribeSessionChanges(() => setThreadsRevision((n) => n + 1)), []);
+
+  // Persist only side chats, and only once they have a server thread id: a
+  // bare tab with no history has nothing to restore. ``threadsRevision``
+  // changes when a first turn binds the thread, so the id is written then.
   useEffect(() => {
-    if (!launcherOpen || !sessionId) return;
+    if (!recoveryPrincipal() || hydratedTabsKey !== tabsKey) return;
+    const persistable: PersistedSideChatTab[] = [];
+    for (const tab of tabs) {
+      if (tab.kind !== "side-chat" || !tab.context.sideChat) continue;
+      const followupSessionId =
+        tab.context.followupSessionId ||
+        followups?.getThread(tab.context.questionKey).sessionId ||
+        null;
+      if (!followupSessionId) continue;
+      persistable.push({
+        id: tab.id,
+        label: tab.label,
+        questionKey: tab.context.questionKey,
+        followupSessionId,
+        language: tab.context.language,
+        sideChat: {
+          parentSessionId: tab.context.sideChat.parentSessionId,
+          leafMessageId: tab.context.sideChat.leafMessageId,
+          sourceMessageId: tab.context.sideChat.sourceMessageId ?? null,
+          parentTitle: tab.context.sideChat.parentTitle,
+          responder: tab.context.sideChat.responder,
+        },
+      });
+    }
+    const key = viewerTabsStorageKey(tabsKey);
+    if (persistable.length === 0) {
+      browserStorage.removeRaw("local", key);
+      return;
+    }
+    const payload: PersistedViewerTabs = {
+      version: 1,
+      tabs: persistable,
+      activeTabId: persistable.some((tab) => tab.id === activeTabId)
+        ? activeTabId
+        : null,
+    };
+    browserStorage.writeRaw("local", key, JSON.stringify(payload));
+  }, [
+    activeTabId,
+    followups,
+    hydratedTabsKey,
+    tabs,
+    tabsKey,
+    threadsRevision,
+  ]);
+  useEffect(() => {
+    if (providedThreads !== undefined || !launcherOpen || !sessionId) return;
     const controller = new AbortController();
     listSessionThreads(sessionId, workspaceId ?? undefined, controller.signal)
-      .then((rows) => setThreads({ sessionId, rows }))
+      .then((rows) => setLauncherThreadRows({ sessionId, rows }))
       .catch(() => {
         /* the launcher simply omits threads it cannot read */
       });
     return () => controller.abort();
-  }, [launcherOpen, sessionId, threadsRevision, workspaceId]);
+  }, [launcherOpen, providedThreads, sessionId, threadsRevision, workspaceId]);
 
   const openThreadSessionIds = new Set(
     tabs.flatMap((tab) =>
@@ -934,7 +1283,9 @@ function SessionViewerPanelInner(
         : [],
     ),
   );
-  const threadRows = threads.sessionId === sessionId ? threads.rows : [];
+  const threadRows =
+    providedThreads ??
+    (launcherThreadRows.sessionId === sessionId ? launcherThreadRows.rows : []);
   const launcherThreads: LauncherThread[] = threadRows
     .filter((row) => !openThreadSessionIds.has(row.session_id))
     .slice(0, 6)
@@ -996,6 +1347,59 @@ function SessionViewerPanelInner(
   // paste a URL or pick a local file to open as the first tab.
   const visible = open && entered;
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null;
+  const fileTab = activeTab?.kind === "file" ? activeTab : null;
+  const fileSource = fileTab?.source;
+  const sourceUrl = fileSource?.url;
+  const previewUrl = fileSource ? resolveSourceUrl(fileSource, apiUrl) : null;
+  const probeUrl = sourceUrl && isChatFileLink(sourceUrl) ? previewUrl : null;
+  const fileTabId = fileTab?.id;
+  const [fileCheck, setFileCheck] = useState<{
+    tabId: string | undefined;
+    url: string | null;
+    available: boolean | null;
+  }>({ tabId: fileTabId, url: probeUrl, available: null });
+  if (fileCheck.tabId !== fileTabId || fileCheck.url !== probeUrl) {
+    setFileCheck({ tabId: fileTabId, url: probeUrl, available: null });
+  }
+  useEffect(() => {
+    if (!fileTabId || !probeUrl) return;
+    const controller = new AbortController();
+    void apiFetch(probeUrl, {
+      method: "HEAD",
+      signal: controller.signal,
+      skipAuthRedirect: true,
+    }).then(
+      (response) => {
+        if (controller.signal.aborted) return;
+        if (response.ok) {
+          const filename = filenameFromDisposition(response.headers.get("content-disposition"), "");
+          const mimeType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+          setTabs((current) => current.map((tab) => {
+            if (tab.kind !== "file" || tab.id !== fileTabId || tab.source.url !== sourceUrl) return tab;
+            const name = tab.source.filename || filename;
+            const mime = tab.source.mimeType || mimeType;
+            if (name === tab.source.filename && mime === tab.source.mimeType) return tab;
+            return {
+              ...tab,
+              label: tab.source.filename ? tab.label : name || tab.label,
+              source: { ...tab.source, filename: name, mimeType: mime },
+            };
+          }));
+        }
+        setFileCheck({ tabId: fileTabId, url: probeUrl, available: response.ok || response.status === 405 });
+      },
+      () => {
+        if (!controller.signal.aborted) {
+          setFileCheck({ tabId: fileTabId, url: probeUrl, available: false });
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [fileTabId, probeUrl, sourceUrl]);
+
+  const checkingFile = Boolean(probeUrl && fileCheck.available === null);
+  const fileAvailable = probeUrl ? fileCheck.available === true : Boolean(previewUrl);
+  const fileUnavailable = !fileAvailable && (Boolean(probeUrl) || fileSource?.extractedText === undefined);
 
   const openLocalFile = useCallback(
     (file: File) => {
@@ -1053,14 +1457,24 @@ function SessionViewerPanelInner(
         onClosePanel={onClose}
         agents={agents}
         actions={
-          activeTab?.kind === "file" ? (
-            <FileTabActions source={activeTab.source} />
+          fileSource && previewUrl && fileAvailable ? (
+            <FileTabActions fileUrl={previewUrl} filename={fileSource.filename} />
           ) : null
         }
       />
       <div className="relative min-h-0 flex-1 overflow-hidden bg-[var(--card)]">
         {activeTab?.kind === "file" ? (
-          <FileTabBody source={activeTab.source} />
+          <FileTabBody
+            key={activeTab.id}
+            source={activeTab.source}
+            previewUrl={previewUrl}
+            checking={checkingFile}
+            unavailable={fileUnavailable}
+            onBack={() => {
+              closeTab(activeTab.id, { remember: false });
+              onClose();
+            }}
+          />
         ) : activeTab?.kind === "web" ? (
           <WebTabBody key={activeTab.url} url={activeTab.url} />
         ) : activeTab?.kind === "markdown-note" ? (
@@ -1082,6 +1496,9 @@ function SessionViewerPanelInner(
             agents={agents}
             onResponderChange={(responder) =>
               setSideChatResponder(activeTab.id, responder)
+            }
+            onThreadSessionBound={(threadSessionId) =>
+              bindSideChatThread(activeTab.id, threadSessionId)
             }
           />
         ) : activeTab?.kind === "geogebra" ? (
@@ -1134,7 +1551,15 @@ function SessionViewerPanelInner(
   );
 }
 
-const SessionViewerPanel = memo(forwardRef(SessionViewerPanelInner));
+const ScopedViewerPanel = forwardRef(SessionViewerPanelInner);
+const subscribePrincipal = (listener: () => void) => {
+  window.addEventListener(RECOVERY_PRINCIPAL_CHANGED, listener);
+  return () => window.removeEventListener(RECOVERY_PRINCIPAL_CHANGED, listener);
+};
+const SessionViewerPanel = memo(forwardRef<SessionViewerPanelHandle, SessionViewerPanelProps>(function SessionViewerPanel(props, ref) {
+  const principal = useSyncExternalStore(subscribePrincipal, recoveryPrincipal, () => null);
+  return <ScopedViewerPanel key={principal ?? "unresolved"} ref={ref} {...props} />;
+}));
 export default SessionViewerPanel;
 
 /* ------------------------------------------------------------------ */
@@ -1337,46 +1762,26 @@ function ActivityHome({
 /*  File tab body                                                      */
 /* ------------------------------------------------------------------ */
 
-/** Where a file tab's bytes can be fetched: the served URL, or a data URL
- *  for a pending (un-sent) base64 attachment so download / open-in-browser
- *  still work before it is uploaded. */
-function fileUrlFor(source: FilePreviewSource): string | null {
-  const previewUrl = resolveSourceUrl(source, apiUrl);
-  if (previewUrl) return previewUrl;
-  if (source.base64) {
-    const mime = source.mimeType || "application/octet-stream";
-    return `data:${mime};base64,${source.base64}`;
-  }
-  return null;
-}
-
 /** Download + open-in-browser for the focused file tab, shown in the tab
  *  bar. The tab already names the file, so these are bare icons. */
-function FileTabActions({ source }: { source: FilePreviewSource }) {
+function FileTabActions({ fileUrl, filename }: { fileUrl: string; filename: string }) {
   const { t } = useTranslation();
-  const fileUrl = useMemo(() => fileUrlFor(source), [source]);
-  const filename = source.filename || t("Attachment");
   return (
     <>
-      {fileUrl ? (
-        <Tooltip label={t("Download")} side="bottom">
-          <a
-            href={fileUrl}
-            download={filename}
-            className={HEADER_ICON}
-            aria-label={t("Download")}
-          >
-            <Download size={15} strokeWidth={1.8} />
-          </a>
-        </Tooltip>
-      ) : null}
+      <Tooltip label={t("Download")} side="bottom">
+        <a
+          href={fileUrl}
+          download={filename || t("Attachment")}
+          className={HEADER_ICON}
+          aria-label={t("Download")}
+        >
+          <Download size={15} strokeWidth={1.8} />
+        </a>
+      </Tooltip>
       <Tooltip label={t("Open in browser")} side="bottom">
         <button
           type="button"
-          onClick={() => {
-            if (fileUrl) window.open(fileUrl, "_blank", "noopener,noreferrer");
-          }}
-          disabled={!fileUrl}
+          onClick={() => window.open(fileUrl, "_blank", "noopener,noreferrer")}
           className={HEADER_ICON}
           aria-label={t("Open in browser")}
         >
@@ -1387,12 +1792,53 @@ function FileTabActions({ source }: { source: FilePreviewSource }) {
   );
 }
 
-function FileTabBody({ source }: { source: FilePreviewSource }) {
-  const previewUrl = useMemo(() => resolveSourceUrl(source, apiUrl), [source]);
+function FileTabBody({
+  source,
+  previewUrl,
+  checking,
+  unavailable,
+  onBack,
+}: {
+  source: FilePreviewSource;
+  previewUrl: string | null;
+  checking: boolean;
+  unavailable: boolean;
+  onBack: () => void;
+}) {
+  const { t } = useTranslation();
+  if (checking) {
+    return (
+      <div role="status" aria-label={t("Loading")} className="grid h-full place-items-center">
+        <Loader2 aria-hidden="true" className="size-5 animate-spin text-[var(--muted-foreground)]" />
+      </div>
+    );
+  }
+  if (unavailable) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+        <p role="status" className="text-sm text-[var(--muted-foreground)]">{t("This file is unavailable.")}</p>
+        <button
+          type="button"
+          onClick={onBack}
+          className={`inline-flex h-8 items-center gap-2 rounded-lg px-3 text-sm text-[var(--foreground)] hover:bg-[var(--muted)]/30 ${TAB_FOCUS}`}
+        >
+          <ArrowLeft size={16} aria-hidden="true" />
+          {t("Back to conversation")}
+        </button>
+      </div>
+    );
+  }
   const kind = previewKindFor(source);
   return (
-    <div className="relative h-full overflow-hidden">
-      <PreviewBody source={source} previewUrl={previewUrl} kind={kind} />
+    <div className="flex h-full flex-col">
+      {source.url?.startsWith("/files/workspace-items/") && isChatFileLink(source.url) ? (
+        <div className="shrink-0 border-b border-[var(--border)]/60 px-4 py-1.5 text-xs text-[var(--muted-foreground)]">
+          {t("Conversation snapshot")}
+        </div>
+      ) : null}
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        <PreviewBody source={source} previewUrl={previewUrl} kind={kind} />
+      </div>
     </div>
   );
 }
@@ -1426,6 +1872,10 @@ const PreviewBody = memo(function PreviewBody({
 
   if (!previewUrl) {
     return <FallbackPreview filename={filename} url={null} reason="legacy" />;
+  }
+
+  if (source.url && isChatVideoLessonLink(source.url)) {
+    return <VideoLessonFrame src={previewUrl} title={filename} className="h-full w-full border-0" />;
   }
 
   switch (kind) {

@@ -3,12 +3,13 @@
 import Image from 'next/image'
 import Link from 'next/link'
 import { useId, useState, type ReactNode } from 'react'
-import { Check, ChevronDown, Settings, Settings2, Sparkles } from 'lucide-react'
+import { Check, ChevronDown, Settings2, Sparkles } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useMenuPopover } from '@/shared/ui/useMenuPopover'
 import Tooltip from '@/shared/ui/Tooltip'
 import { useWorkspaceChoices } from '@/components/workspaces/useWorkspaceChoices'
 import { VersionBadge } from '@/components/sidebar/VersionBadge'
+import { clientEditionLabel } from '@/lib/version'
 import { useStudentMode } from '@/hooks/useStudentMode'
 
 const GLYPH_TINTS = ['#e3655b', '#d9822b', '#c9a227', '#4f9d69', '#3d8fb8', '#6c6fd1', '#a35fc0', '#c25b8a']
@@ -136,15 +137,15 @@ export function WorkspaceMenu({
             <Sparkles size={16} strokeWidth={1.6} className="text-blue-500" />
             <span className="flex-1 font-medium">{studentMode ? '👶 孩子专注模式 (开)' : '⚙️ 全功能模式 (开)'}</span>
           </button>
-          <div className="dt-menu-divider" />
-          <Link role="menuitem" href="/settings" prefetch={false} onClick={close} className="dt-menu-item">
-            <Settings size={16} strokeWidth={1.6} />
-            <span className="flex-1">{t('Settings')}</span>
-          </Link>
           {accountSlot ? <div className="dt-menu-slot">{accountSlot}</div> : null}
           <div className="dt-menu-divider" />
           <div className="dt-menu-footer">
-            <span>DeepTutor</span>
+            <span
+              className="min-w-0 truncate"
+              title={clientEditionLabel(process.env.NEXT_PUBLIC_APP_VERSION)}
+            >
+              {clientEditionLabel(process.env.NEXT_PUBLIC_APP_VERSION, undefined, 'short')}
+            </span>
             <VersionBadge onNavigate={close} />
           </div>
         </div>
